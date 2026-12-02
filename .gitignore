@@ -1,0 +1,14 @@
+.venv/
+.env
+.worktrees/
+.runs/
+.workbuddy-ai/
+Gemini-*.md
+gemma4.md
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.DS_Store
