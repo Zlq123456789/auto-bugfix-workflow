@@ -9,10 +9,12 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from bugfix_workflow.config import ANTIGRAVITY_MODEL_OPTIONS, Settings, get_settings, update_env_file
 from bugfix_workflow.integrations.antigravity_client import (
@@ -241,6 +243,7 @@ def _build_antigravity_prompt(
     target_repo_path: Path | None = None,
     template_id: str = "",
     template_name: str = "",
+    plugin_root: Path | None = None,
 ) -> str:
     submit_flag = "--submit-mr" if opts.submit_mr else "不传 --submit-mr（仅本地提交和校验）"
     tc_flag = (
@@ -281,10 +284,11 @@ def _build_antigravity_prompt(
     proj_desc = project_name or (target_repo_path.name if target_repo_path else "")
     repo_line = f"（目标项目：{proj_desc}，仓库路径：{target_repo_path}）" if target_repo_path else (f"（目标项目：{proj_desc}）" if proj_desc else "")
     tpl_line = f"（流程模板：{template_name}）" if template_name else ""
+    skill_md = (plugin_root or (Path.home() / ".gemini/config/plugins/ha-auto-bugfix")) / "skills/ha-auto-bugfix/SKILL.md"
 
     return (
         f"请立即执行 AutoFlow 工作流任务（run_id={run_id}）{repo_line}{tpl_line}：\n"
-        f"1. 首先用 read_file 读取 /Users/zlq/.gemini/config/plugins/ha-auto-bugfix/skills/ha-auto-bugfix/SKILL.md 了解工作流脚本规范，并按所选流程模板的节点步骤执行。\n"
+        f"1. 首先用 read_file 读取 {skill_md} 了解工作流脚本规范，并按所选流程模板的节点步骤执行。\n"
         f"2. 读取任务详情文件：{issue_md_path}（若目标项目存在 GEMINI.md 或 .cursor/rules/*.mdc，请优先阅读目标项目规范）。\n"
         f"3. {img_hint}\n"
         f"4. 执行过程中务必在每一步（step-update、worktree-create、verify、deliver）传入 `--run-id {run_id}`，"
@@ -406,6 +410,7 @@ def _persist_zero_key_task(
         target_repo_path=Path(eff_repo_path),
         template_id=resolved_tpl_id,
         template_name=resolved_tpl_name,
+        plugin_root=cfg.plugin_root,
     )
 
     report = "\n".join(
@@ -564,7 +569,6 @@ def create_app(
     ag_client_factory: Callable[[], AntigravityClient] | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
-    custom_runner = runner is not None
     wf_runner = runner or WorkflowRunner(cfg)
     active_env_path = (env_path or (Path.cwd() / ".env")).resolve()
     state: dict[str, object] = {"settings": cfg, "runner": wf_runner, "reconcile_ts": {}}
@@ -613,6 +617,10 @@ def create_app(
             return rec
         ts_map: dict[str, float] = state["reconcile_ts"]  # type: ignore[assignment]
         now_mono = time.monotonic()
+        if len(ts_map) > 100:
+            stale = [k for k, ts in ts_map.items() if now_mono - ts >= 60.0]
+            for k in stale:
+                ts_map.pop(k, None)
         if now_mono - ts_map.get(rec.run_id, 0.0) < 3.0:
             return rec
         ts_map[rec.run_id] = now_mono
@@ -620,12 +628,25 @@ def create_app(
 
     app = FastAPI(title="AutoFlow", version="0.1.0")
 
+    _trusted_hosts = {"127.0.0.1", "localhost", "::1", "testserver", "bugfix.local"}
+
+    @app.middleware("http")
+    async def _local_origin_guard(request: Request, call_next):
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            origin = (request.headers.get("origin") or "").strip()
+            if origin and origin != "null":
+                parsed = urlparse(origin)
+                host = (parsed.hostname or "").lower()
+                if host not in _trusted_hosts and parsed.netloc != request.url.netloc:
+                    return JSONResponse({"detail": f"Untrusted Origin: {origin}"}, status_code=403)
+        return await call_next(request)
+
     @app.get("/", response_class=HTMLResponse)
-    async def index() -> str:
+    def index() -> str:
         return STATIC_INDEX.read_text(encoding="utf-8")
 
     @app.get("/api/config")
-    async def get_config_status(request: Request) -> dict[str, object]:
+    def get_config_status(request: Request) -> dict[str, object]:
         base_cfg: Settings = state["settings"]  # type: ignore[assignment]
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, resolved_ctx, is_default = _resolve_request_scope(request)
@@ -639,7 +660,7 @@ def create_app(
         )
 
     @app.get("/api/settings")
-    async def get_settings_view(request: Request) -> dict[str, object]:
+    def get_settings_view(request: Request) -> dict[str, object]:
         base_cfg: Settings = state["settings"]  # type: ignore[assignment]
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, resolved_ctx, is_default = _resolve_request_scope(request)
@@ -653,7 +674,7 @@ def create_app(
         )
 
     @app.get("/api/auto-claim/status")
-    async def get_auto_claim_status(request: Request) -> dict[str, object]:
+    def get_auto_claim_status(request: Request) -> dict[str, object]:
         base_cfg: Settings = state["settings"]  # type: ignore[assignment]
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _resolved_ctx, _is_default = _resolve_request_scope(request)
@@ -669,7 +690,7 @@ def create_app(
         return {**status, "ready_queue_count": len(queue)}
 
     @app.get("/api/branches")
-    async def get_repo_branches(request: Request) -> dict[str, object]:
+    def get_repo_branches(request: Request) -> dict[str, object]:
         eff_cfg, _resolved_ctx, is_default = _resolve_request_scope(request)
         is_git_repo = (eff_cfg.target_repo_path / ".git").exists()
         branches, current_branch = list_repo_branches(eff_cfg.target_repo_path)
@@ -685,7 +706,7 @@ def create_app(
         }
 
     @app.post("/api/settings")
-    async def save_settings(request: Request, payload: SettingsUpdateRequest) -> dict[str, object]:
+    def save_settings(request: Request, payload: SettingsUpdateRequest) -> dict[str, object]:
         base_cfg: Settings = state["settings"]  # type: ignore[assignment]
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, resolved_ctx, is_default = _resolve_request_scope(request)
@@ -721,11 +742,8 @@ def create_app(
         update_env_file(active_env_path, shared_updates)
         new_base_cfg = get_settings(env_file=active_env_path)
         state["settings"] = new_base_cfg
-        if custom_runner:
-            state["runner"].settings = new_base_cfg  # type: ignore[attr-defined]
-        else:
-            state["runner"] = WorkflowRunner(new_base_cfg)
-        cur_runner_after: WorkflowRunner = state["runner"]  # type: ignore[assignment]
+        cur_runner.update_settings(new_base_cfg)
+        cur_runner_after: WorkflowRunner = cur_runner
 
         profile_updates: dict[str, Any] = {
             "antigravity_model": payload.antigravity_model.strip(),
@@ -776,7 +794,7 @@ def create_app(
         }
 
     @app.get("/api/jira/issues")
-    async def list_jira_issues(request: Request, limit: int = 30):
+    def list_jira_issues(request: Request, limit: int = 30):
         eff_cfg, resolved_ctx, _is_default = _resolve_request_scope(request)
         if not eff_cfg.jira_configured:
             raise HTTPException(status_code=400, detail="Jira 凭据未配置，请先在页面上方填写账号密码并保存")
@@ -793,31 +811,104 @@ def create_app(
         except JiraClientError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    @app.post("/api/runs/jira")
-    async def start_jira_run(request: Request, payload: JiraRunRequest):
-        cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
-        eff_cfg, resolved_ctx, is_default = _resolve_request_scope(request)
-        clean_key = payload.issue_key.strip().upper()
-        is_client_mode = payload.execution_mode == "client"
-        chosen_model = "" if is_client_mode else (payload.model.strip() or eff_cfg.antigravity_model)
-        chosen_branch = (payload.commit_branch.strip() or eff_cfg.target_commit_branch).strip()
+    def _build_run_options(
+        eff_cfg: Settings,
+        *,
+        execution_mode: str,
+        model: str,
+        commit_branch: str,
+        submit_mr: bool,
+        run_typecheck: bool,
+        run_unit_test: bool,
+        post_jira_comment: bool,
+        keep_worktree: bool,
+        auto_claim: bool,
+        confirm_plan: bool,
+    ) -> tuple[RunOptions, bool, str]:
+        is_client_mode = execution_mode == "client"
+        chosen_model = "" if is_client_mode else (model.strip() or eff_cfg.antigravity_model)
+        chosen_branch = (commit_branch.strip() or eff_cfg.target_commit_branch).strip()
         opts = RunOptions(
-            submit_mr=payload.submit_mr,
-            run_typecheck=payload.run_typecheck,
-            run_unit_test=payload.run_unit_test,
-            post_jira_comment=payload.post_jira_comment,
-            keep_worktree=payload.keep_worktree,
-            auto_claim=payload.auto_claim if is_client_mode else False,
-            confirm_plan=payload.confirm_plan,
+            submit_mr=submit_mr,
+            run_typecheck=run_typecheck,
+            run_unit_test=run_unit_test,
+            post_jira_comment=post_jira_comment,
+            keep_worktree=keep_worktree,
+            auto_claim=auto_claim if is_client_mode else False,
+            confirm_plan=confirm_plan,
             commit_branch=chosen_branch,
             model=chosen_model,
             model_source="client" if is_client_mode else "web",
             model_label="跟随客户端当前模型" if is_client_mode else _resolve_model_label(chosen_model),
         )
+        return opts, is_client_mode, chosen_model
 
+    def _create_zero_key_and_maybe_dispatch(
+        cur_runner: WorkflowRunner,
+        eff_cfg: Settings,
+        resolved_ctx: ProjectContext,
+        is_default: bool,
+        bug: BugInput,
+        opts: RunOptions,
+        *,
+        is_client_mode: bool,
+        auto_claim: bool,
+        chosen_model: str,
+        template_id: str,
+    ) -> RunRecord:
         proj_id = eff_cfg.antigravity_target_project_id
         proj_name = resolved_ctx.project_name or eff_cfg.target_repo_path.name
         repo_path = str(eff_cfg.target_repo_path)
+        rec = _persist_zero_key_task(
+            eff_cfg,
+            cur_runner,
+            bug,
+            opts,
+            project_id=proj_id,
+            project_name=proj_name,
+            repo_path=repo_path,
+            template_key=_template_key_for_scope(eff_cfg, is_default),
+            template_id=template_id,
+        )
+        if not is_client_mode and auto_claim:
+            ag_client = make_ag_client()
+            if ag_client.is_available:
+                try:
+                    rec = _dispatch_to_antigravity(
+                        cur_runner,
+                        ag_client,
+                        rec,
+                        model=chosen_model,
+                        project_id=proj_id or None,
+                        target_repo_name=proj_name,
+                    )
+                except AntigravityClientError as exc:
+                    cur_runner.update_run_progress(
+                        rec.run_id,
+                        level="warning",
+                        message=f"自动派发 Antigravity 失败（可点击手动重试或复制指令）：{exc}",
+                    )
+                    rec = cur_runner.get_run(rec.run_id) or rec
+        return rec
+
+    @app.post("/api/runs/jira")
+    def start_jira_run(request: Request, payload: JiraRunRequest):
+        cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
+        eff_cfg, resolved_ctx, is_default = _resolve_request_scope(request)
+        clean_key = payload.issue_key.strip().upper()
+        opts, is_client_mode, chosen_model = _build_run_options(
+            eff_cfg,
+            execution_mode=payload.execution_mode,
+            model=payload.model,
+            commit_branch=payload.commit_branch,
+            submit_mr=payload.submit_mr,
+            run_typecheck=payload.run_typecheck,
+            run_unit_test=payload.run_unit_test,
+            post_jira_comment=payload.post_jira_comment,
+            keep_worktree=payload.keep_worktree,
+            auto_claim=payload.auto_claim,
+            confirm_plan=payload.confirm_plan,
+        )
 
         if not eff_cfg.gemini_configured:
             if not eff_cfg.jira_configured:
@@ -827,45 +918,27 @@ def create_app(
                     bug = client.get_issue_as_bug_input(clean_key)
             except JiraClientError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
-            rec = _persist_zero_key_task(
-                eff_cfg,
+            rec = _create_zero_key_and_maybe_dispatch(
                 cur_runner,
+                eff_cfg,
+                resolved_ctx,
+                is_default,
                 bug,
                 opts,
-                project_id=proj_id,
-                project_name=proj_name,
-                repo_path=repo_path,
-                template_key=_template_key_for_scope(eff_cfg, is_default),
+                is_client_mode=is_client_mode,
+                auto_claim=payload.auto_claim,
+                chosen_model=chosen_model,
                 template_id=payload.template_id,
             )
-            if not is_client_mode and payload.auto_claim:
-                ag_client = make_ag_client()
-                if ag_client.is_available:
-                    try:
-                        rec = _dispatch_to_antigravity(
-                            cur_runner,
-                            ag_client,
-                            rec,
-                            model=chosen_model,
-                            project_id=proj_id or None,
-                            target_repo_name=proj_name,
-                        )
-                    except AntigravityClientError as exc:
-                        cur_runner.update_run_progress(
-                            rec.run_id,
-                            level="warning",
-                            message=f"自动派发 Antigravity 失败（可点击手动重试或复制指令）：{exc}",
-                        )
-                        rec = cur_runner.get_run(rec.run_id) or rec
             return rec.model_dump()
 
         bug = BugInput(source="jira", issue_key=clean_key, title=clean_key)
         rec = cur_runner.start_run_background(
             bug,
             opts,
-            project_id=proj_id,
-            project_name=proj_name,
-            repo_path=repo_path,
+            project_id=eff_cfg.antigravity_target_project_id,
+            project_name=resolved_ctx.project_name or eff_cfg.target_repo_path.name,
+            repo_path=str(eff_cfg.target_repo_path),
             settings_override=eff_cfg,
         )
         return rec.model_dump()
@@ -888,7 +961,6 @@ def create_app(
         images: Optional[list[UploadFile]] = File(default=None),
     ):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
-        eff_cfg, resolved_ctx, is_default = _resolve_request_scope(request)
         img_inputs: list[ImageInput] = []
         for idx, file in enumerate(images or []):
             raw = await file.read()
@@ -901,77 +973,57 @@ def create_app(
                     data_base64=base64.b64encode(raw).decode("ascii"),
                 )
             )
-        bug = BugInput(
-            source="manual",
-            title=title.strip(),
-            description=description.strip(),
-            images=img_inputs,
-        )
-        is_client_mode = execution_mode == "client"
-        chosen_model = "" if is_client_mode else (model.strip() or eff_cfg.antigravity_model)
-        chosen_branch = (commit_branch.strip() or eff_cfg.target_commit_branch).strip()
-        opts = RunOptions(
-            submit_mr=submit_mr,
-            run_typecheck=run_typecheck,
-            run_unit_test=run_unit_test,
-            keep_worktree=keep_worktree,
-            auto_claim=auto_claim if is_client_mode else False,
-            confirm_plan=confirm_plan,
-            commit_branch=chosen_branch,
-            model=chosen_model,
-            model_source="client" if is_client_mode else "web",
-            model_label="跟随客户端当前模型" if is_client_mode else _resolve_model_label(chosen_model),
-        )
 
-        proj_id = eff_cfg.antigravity_target_project_id
-        proj_name = resolved_ctx.project_name or eff_cfg.target_repo_path.name
-        repo_path = str(eff_cfg.target_repo_path)
-
-        if not eff_cfg.gemini_configured:
-            rec = _persist_zero_key_task(
+        def _create_sync() -> dict[str, Any]:
+            eff_cfg, resolved_ctx, is_default = _resolve_request_scope(request)
+            bug = BugInput(
+                source="manual",
+                title=title.strip(),
+                description=description.strip(),
+                images=img_inputs,
+            )
+            opts, is_client_mode, chosen_model = _build_run_options(
                 eff_cfg,
-                cur_runner,
+                execution_mode=execution_mode,
+                model=model,
+                commit_branch=commit_branch,
+                submit_mr=submit_mr,
+                run_typecheck=run_typecheck,
+                run_unit_test=run_unit_test,
+                post_jira_comment=False,
+                keep_worktree=keep_worktree,
+                auto_claim=auto_claim,
+                confirm_plan=confirm_plan,
+            )
+            if not eff_cfg.gemini_configured:
+                rec = _create_zero_key_and_maybe_dispatch(
+                    cur_runner,
+                    eff_cfg,
+                    resolved_ctx,
+                    is_default,
+                    bug,
+                    opts,
+                    is_client_mode=is_client_mode,
+                    auto_claim=auto_claim,
+                    chosen_model=chosen_model,
+                    template_id=template_id,
+                )
+                return rec.model_dump()
+
+            rec = cur_runner.start_run_background(
                 bug,
                 opts,
-                project_id=proj_id,
-                project_name=proj_name,
-                repo_path=repo_path,
-                template_key=_template_key_for_scope(eff_cfg, is_default),
-                template_id=template_id,
+                project_id=eff_cfg.antigravity_target_project_id,
+                project_name=resolved_ctx.project_name or eff_cfg.target_repo_path.name,
+                repo_path=str(eff_cfg.target_repo_path),
+                settings_override=eff_cfg,
             )
-            if not is_client_mode and auto_claim:
-                ag_client = make_ag_client()
-                if ag_client.is_available:
-                    try:
-                        rec = _dispatch_to_antigravity(
-                            cur_runner,
-                            ag_client,
-                            rec,
-                            model=chosen_model,
-                            project_id=proj_id or None,
-                            target_repo_name=proj_name,
-                        )
-                    except AntigravityClientError as exc:
-                        cur_runner.update_run_progress(
-                            rec.run_id,
-                            level="warning",
-                            message=f"自动派发 Antigravity 失败（可点击手动重试或复制指令）：{exc}",
-                        )
-                        rec = cur_runner.get_run(rec.run_id) or rec
             return rec.model_dump()
 
-        rec = cur_runner.start_run_background(
-            bug,
-            opts,
-            project_id=proj_id,
-            project_name=proj_name,
-            repo_path=repo_path,
-            settings_override=eff_cfg,
-        )
-        return rec.model_dump()
+        return await run_in_threadpool(_create_sync)
 
     @app.post("/api/runs/{run_id}/dispatch")
-    async def dispatch_existing_run(run_id: str, payload: DispatchRequest | None = None):
+    def dispatch_existing_run(run_id: str, payload: DispatchRequest | None = None):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         rec = cur_runner.get_run(run_id)
         if not rec:
@@ -1004,6 +1056,7 @@ def create_app(
             target_repo_path=run_cfg.target_repo_path,
             template_id=rec.template_id,
             template_name=rec.template_name,
+            plugin_root=run_cfg.plugin_root,
         )
         try:
             updated = _dispatch_to_antigravity(
@@ -1019,7 +1072,7 @@ def create_app(
         return updated.model_dump()
 
     @app.get("/api/runs")
-    async def list_runs(request: Request, limit: int = 30, summary: bool = False):
+    def list_runs(request: Request, limit: int = 30, summary: bool = False):
         base_cfg: Settings = state["settings"]  # type: ignore[assignment]
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _resolved_ctx, _is_default = _resolve_request_scope(request)
@@ -1070,7 +1123,7 @@ def create_app(
         }
 
     @app.get("/api/runs/ready")
-    async def list_ready_runs(request: Request, model_source: str | None = None, include_manual: bool = False):
+    def list_ready_runs(request: Request, model_source: str | None = None, include_manual: bool = False):
         base_cfg: Settings = state["settings"]  # type: ignore[assignment]
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         raw_ctx = request.headers.get("x-bugfix-context")
@@ -1094,7 +1147,7 @@ def create_app(
         return {"runs": [r.model_dump() for r in ready_runs]}
 
     @app.post("/api/runs/claim")
-    async def claim_ready_run(request: Request, payload: ClaimRunRequest | None = None):
+    def claim_ready_run(request: Request, payload: ClaimRunRequest | None = None):
         base_cfg: Settings = state["settings"]  # type: ignore[assignment]
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         req = payload or ClaimRunRequest()
@@ -1127,7 +1180,7 @@ def create_app(
         return {"claimed": True, "run": rec.model_dump()}
 
     @app.post("/api/runs/{run_id}/queue-claim")
-    async def queue_run_for_claim(run_id: str):
+    def queue_run_for_claim(run_id: str):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         rec = cur_runner.mark_run_auto_claim(run_id, enabled=True)
         if not rec:
@@ -1135,7 +1188,7 @@ def create_app(
         return rec.model_dump()
 
     @app.get("/api/runs/{run_id}")
-    async def get_run(run_id: str):
+    def get_run(run_id: str):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         rec = cur_runner.get_run(run_id)
         if not rec:
@@ -1144,7 +1197,7 @@ def create_app(
         return rec.model_dump()
 
     @app.post("/api/runs/{run_id}/decision")
-    async def submit_run_decision(run_id: str, payload: DecisionSubmitRequest):
+    def submit_run_decision(run_id: str, payload: DecisionSubmitRequest):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         rec = cur_runner.get_run(run_id)
         if not rec:
@@ -1174,7 +1227,7 @@ def create_app(
         return updated.model_dump()
 
     @app.post("/api/runs/{run_id}/progress")
-    async def update_run_progress_api(run_id: str, payload: ProgressUpdateRequest):
+    def update_run_progress_api(run_id: str, payload: ProgressUpdateRequest):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         vr = VerifyResult.model_validate(payload.verify_result) if payload.verify_result else None
         dr = DeliverResult.model_validate(payload.deliver_result) if payload.deliver_result else None
@@ -1216,147 +1269,165 @@ def create_app(
             target_repo_path=run_cfg.target_repo_path,
             template_id=rec.template_id,
             template_name=rec.template_name,
+            plugin_root=run_cfg.plugin_root,
         )
 
-    @app.post("/api/runs/{run_id}/nodes")
-    async def add_custom_node(run_id: str, payload: NodeCreateRequest):
-        cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
-        rec = cur_runner.get_run(run_id)
-        if not rec:
-            raise HTTPException(status_code=404, detail="Run not found")
-        run_cfg, _, _ = _resolve_run_settings(rec)
+    def _derive_node_description(
+        action_type: str,
+        params: dict[str, Any],
+        instruction: str,
+        rec: RunRecord,
+        run_cfg: Settings,
+        fallback: str = "自定义规则 / 任务",
+    ) -> str:
+        inst_line = (instruction or "").strip().splitlines()[0] if (instruction or "").strip() else ""
+        if action_type == "git_push":
+            br = str(params.get("branch") or rec.options.commit_branch or run_cfg.target_commit_branch)
+            return f"推送分支 {br} 到 origin"
+        if action_type == "git_merge":
+            src = str(params.get("source_branch") or rec.options.commit_branch or run_cfg.target_commit_branch)
+            tgt = str(params.get("target_branch") or "")
+            return f"合并 {src} → {tgt or '目标分支'}"
+        if action_type == "shell_cmd":
+            cmd = str(params.get("command") or inst_line)
+            return f"命令: {cmd[:36]}" if cmd else "执行自定义命令"
+        return inst_line[:44] if inst_line else fallback
 
+    @app.post("/api/runs/{run_id}/nodes")
+    def add_custom_node(run_id: str, payload: NodeCreateRequest):
+        cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         clean_label = payload.label.strip()
         if not clean_label:
             raise HTTPException(status_code=400, detail="节点名称不能为空")
 
-        existing_keys = {s.key for s in rec.stages}
-        key = f"custom_{uuid.uuid4().hex[:6]}"
-        while key in existing_keys:
+        created_key = ""
+
+        def _apply(rec: RunRecord) -> RunRecord:
+            nonlocal created_key
+            run_cfg, _, _ = _resolve_run_settings(rec)
+            existing_keys = {s.key for s in rec.stages}
             key = f"custom_{uuid.uuid4().hex[:6]}"
+            while key in existing_keys:
+                key = f"custom_{uuid.uuid4().hex[:6]}"
+            created_key = key
 
-        desc = payload.description.strip()
-        if not desc:
-            inst_line = (payload.instruction or "").strip().splitlines()[0] if payload.instruction.strip() else ""
-            if payload.action_type == "git_push":
-                br = str(payload.params.get("branch") or rec.options.commit_branch or run_cfg.target_commit_branch)
-                desc = f"推送分支 {br} 到 origin"
-            elif payload.action_type == "git_merge":
-                src = str(payload.params.get("source_branch") or rec.options.commit_branch or run_cfg.target_commit_branch)
-                tgt = str(payload.params.get("target_branch") or "")
-                desc = f"合并 {src} → {tgt or '目标分支'}"
-            elif payload.action_type == "shell_cmd":
-                cmd = str(payload.params.get("command") or inst_line)
-                desc = f"命令: {cmd[:36]}" if cmd else "执行自定义命令"
-            else:
-                desc = inst_line[:44] if inst_line else "自定义规则 / 任务"
-
-        new_stage = StageProgress(
-            key=key,
-            label=clean_label,
-            status="pending" if payload.enabled else "skipped",
-            detail=f"已添加节点：{clean_label}",
-            description=desc,
-            instruction=payload.instruction.strip(),
-            action_type=payload.action_type,
-            params=dict(payload.params),
-            enabled=payload.enabled,
-            is_custom=True,
-        )
-
-        insert_idx = len(rec.stages)
-        for idx, st in enumerate(rec.stages):
-            if st.key == payload.after_key:
-                insert_idx = idx + 1
-                break
-        rec.stages.insert(insert_idx, new_stage)
-        rec.updated_at = utc_now_iso()
-        rec.events.append(
-            WorkflowEvent(
-                node=key,
-                level="info",
-                message=f"新增自定义节点「{clean_label}」({payload.action_type})",
+            desc = payload.description.strip() or _derive_node_description(
+                payload.action_type,
+                payload.params,
+                payload.instruction,
+                rec,
+                run_cfg,
             )
-        )
-        _rebuild_prompt(rec)
-        cur_runner.save_record(rec)
-        return {"created_key": key, "run": rec.model_dump()}
+            new_stage = StageProgress(
+                key=key,
+                label=clean_label,
+                status="pending" if payload.enabled else "skipped",
+                detail=f"已添加节点：{clean_label}",
+                description=desc,
+                instruction=payload.instruction.strip(),
+                action_type=payload.action_type,
+                params=dict(payload.params),
+                enabled=payload.enabled,
+                is_custom=True,
+            )
 
-    @app.patch("/api/runs/{run_id}/nodes/{node_key}")
-    async def update_node_config(run_id: str, node_key: str, payload: NodeUpdateRequest):
-        cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
-        rec = cur_runner.get_run(run_id)
+            insert_idx = len(rec.stages)
+            for idx, st in enumerate(rec.stages):
+                if st.key == payload.after_key:
+                    insert_idx = idx + 1
+                    break
+            rec.stages.insert(insert_idx, new_stage)
+            rec.updated_at = utc_now_iso()
+            rec.events.append(
+                WorkflowEvent(
+                    node=key,
+                    level="info",
+                    message=f"新增自定义节点「{clean_label}」({payload.action_type})",
+                )
+            )
+            _rebuild_prompt(rec)
+            return rec
+
+        rec = cur_runner.mutate_run(run_id, _apply)
         if not rec:
             raise HTTPException(status_code=404, detail="Run not found")
-        run_cfg, _, _ = _resolve_run_settings(rec)
+        return {"created_key": created_key, "run": rec.model_dump()}
 
-        target = next((s for s in rec.stages if s.key == node_key), None)
-        if not target:
-            raise HTTPException(status_code=404, detail="Node not found")
+    @app.patch("/api/runs/{run_id}/nodes/{node_key}")
+    def update_node_config(run_id: str, node_key: str, payload: NodeUpdateRequest):
+        cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
 
-        if payload.label is not None and payload.label.strip():
-            target.label = payload.label.strip()
-        if payload.description is not None:
-            target.description = payload.description.strip()
-        if payload.instruction is not None:
-            target.instruction = payload.instruction.strip()
-        if payload.action_type is not None:
-            target.action_type = payload.action_type
-        if payload.params is not None:
-            target.params = dict(payload.params)
-        if payload.enabled is not None:
-            target.enabled = payload.enabled
-            if not payload.enabled and target.status == "pending":
-                target.status = "skipped"
-            elif payload.enabled and target.status == "skipped":
-                target.status = "pending"
-        if payload.status is not None:
-            target.status = payload.status
-        if payload.detail is not None:
-            target.detail = payload.detail
+        def _apply(rec: RunRecord) -> RunRecord:
+            run_cfg, _, _ = _resolve_run_settings(rec)
+            target = next((s for s in rec.stages if s.key == node_key), None)
+            if not target:
+                raise HTTPException(status_code=404, detail="Node not found")
 
-        if target.is_custom and payload.description is None:
-            if target.action_type == "git_push":
-                br = str(target.params.get("branch") or rec.options.commit_branch or run_cfg.target_commit_branch)
-                target.description = f"推送分支 {br} 到 origin"
-            elif target.action_type == "git_merge":
-                src = str(target.params.get("source_branch") or rec.options.commit_branch or run_cfg.target_commit_branch)
-                tgt = str(target.params.get("target_branch") or "")
-                target.description = f"合并 {src} → {tgt or '目标分支'}"
-            elif target.action_type == "shell_cmd":
-                cmd = str(target.params.get("command") or target.instruction)
-                target.description = f"命令: {cmd[:36]}" if cmd else target.description
-            elif target.instruction:
-                target.description = target.instruction.splitlines()[0][:44]
+            if payload.label is not None and payload.label.strip():
+                target.label = payload.label.strip()
+            if payload.description is not None:
+                target.description = payload.description.strip()
+            if payload.instruction is not None:
+                target.instruction = payload.instruction.strip()
+            if payload.action_type is not None:
+                target.action_type = payload.action_type
+            if payload.params is not None:
+                target.params = dict(payload.params)
+            if payload.enabled is not None:
+                target.enabled = payload.enabled
+                if not payload.enabled and target.status == "pending":
+                    target.status = "skipped"
+                elif payload.enabled and target.status == "skipped":
+                    target.status = "pending"
+            if payload.status is not None:
+                target.status = payload.status
+            if payload.detail is not None:
+                target.detail = payload.detail
 
-        rec.updated_at = utc_now_iso()
-        rec.events.append(WorkflowEvent(node=node_key, level="info", message=f"已更新节点「{target.label}」配置"))
-        _rebuild_prompt(rec)
-        cur_runner.save_record(rec)
+            if target.is_custom and payload.description is None:
+                target.description = _derive_node_description(
+                    target.action_type,
+                    target.params,
+                    target.instruction,
+                    rec,
+                    run_cfg,
+                    fallback=target.description,
+                )
+
+            rec.updated_at = utc_now_iso()
+            rec.events.append(WorkflowEvent(node=node_key, level="info", message=f"已更新节点「{target.label}」配置"))
+            _rebuild_prompt(rec)
+            return rec
+
+        rec = cur_runner.mutate_run(run_id, _apply)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Run not found")
         return rec.model_dump()
 
     @app.delete("/api/runs/{run_id}/nodes/{node_key}")
-    async def delete_custom_node(run_id: str, node_key: str):
+    def delete_custom_node(run_id: str, node_key: str):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
-        rec = cur_runner.get_run(run_id)
+
+        def _apply(rec: RunRecord) -> RunRecord:
+            target = next((s for s in rec.stages if s.key == node_key), None)
+            if not target:
+                raise HTTPException(status_code=404, detail="Node not found")
+            if not target.is_custom:
+                raise HTTPException(status_code=400, detail="内置流程节点不支持删除，可取消启用以跳过")
+
+            rec.stages = [s for s in rec.stages if s.key != node_key]
+            rec.updated_at = utc_now_iso()
+            rec.events.append(WorkflowEvent(node=node_key, level="info", message=f"已删除自定义节点「{target.label}」"))
+            _rebuild_prompt(rec)
+            return rec
+
+        rec = cur_runner.mutate_run(run_id, _apply)
         if not rec:
             raise HTTPException(status_code=404, detail="Run not found")
-
-        target = next((s for s in rec.stages if s.key == node_key), None)
-        if not target:
-            raise HTTPException(status_code=404, detail="Node not found")
-        if not target.is_custom:
-            raise HTTPException(status_code=400, detail="内置流程节点不支持删除，可取消启用以跳过")
-
-        rec.stages = [s for s in rec.stages if s.key != node_key]
-        rec.updated_at = utc_now_iso()
-        rec.events.append(WorkflowEvent(node=node_key, level="info", message=f"已删除自定义节点「{target.label}」"))
-        _rebuild_prompt(rec)
-        cur_runner.save_record(rec)
         return rec.model_dump()
 
     @app.post("/api/runs/{run_id}/nodes/{node_key}/execute")
-    async def execute_single_node(run_id: str, node_key: str, payload: NodeExecuteRequest | None = None):
+    def execute_single_node(run_id: str, node_key: str, payload: NodeExecuteRequest | None = None):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         rec = cur_runner.get_run(run_id)
         if not rec:
@@ -1381,7 +1452,7 @@ def create_app(
         return updated.model_dump()
 
     @app.get("/api/workflow-templates")
-    async def list_workflow_templates_api(request: Request):
+    def list_workflow_templates_api(request: Request):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _, is_default = _resolve_request_scope(request)
         tpl_key = _template_key_for_scope(eff_cfg, is_default)
@@ -1392,7 +1463,7 @@ def create_app(
         }
 
     @app.post("/api/workflow-templates")
-    async def create_workflow_template_api(request: Request, payload: TemplateCreateRequest):
+    def create_workflow_template_api(request: Request, payload: TemplateCreateRequest):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _, is_default = _resolve_request_scope(request)
         tpl_key = _template_key_for_scope(eff_cfg, is_default)
@@ -1423,7 +1494,7 @@ def create_app(
         }
 
     @app.put("/api/workflow-templates/{template_id}")
-    async def update_workflow_template_api(request: Request, template_id: str, payload: TemplateUpdateRequest):
+    def update_workflow_template_api(request: Request, template_id: str, payload: TemplateUpdateRequest):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _, is_default = _resolve_request_scope(request)
         tpl_key = _template_key_for_scope(eff_cfg, is_default)
@@ -1448,7 +1519,7 @@ def create_app(
         }
 
     @app.delete("/api/workflow-templates/{template_id}")
-    async def delete_workflow_template_by_id_api(request: Request, template_id: str):
+    def delete_workflow_template_by_id_api(request: Request, template_id: str):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _, is_default = _resolve_request_scope(request)
         tpl_key = _template_key_for_scope(eff_cfg, is_default)
@@ -1466,7 +1537,7 @@ def create_app(
         }
 
     @app.post("/api/workflow-templates/{template_id}/default")
-    async def set_default_workflow_template_api(request: Request, template_id: str):
+    def set_default_workflow_template_api(request: Request, template_id: str):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _, is_default = _resolve_request_scope(request)
         tpl_key = _template_key_for_scope(eff_cfg, is_default)
@@ -1482,14 +1553,14 @@ def create_app(
         }
 
     @app.get("/api/workflow-template")
-    async def get_workflow_template(request: Request):
+    def get_workflow_template(request: Request):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _, is_default = _resolve_request_scope(request)
         stages = cur_runner.load_workflow_template(project_key=_template_key_for_scope(eff_cfg, is_default))
         return {"stages": [s.model_dump() for s in stages]}
 
     @app.post("/api/workflow-template")
-    async def save_workflow_template(request: Request, payload: WorkflowTemplateRequest):
+    def save_workflow_template(request: Request, payload: WorkflowTemplateRequest):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _, is_default = _resolve_request_scope(request)
         stages_to_save: list[StageProgress] | None = payload.stages
@@ -1507,21 +1578,21 @@ def create_app(
         return {"saved": True, "stages": [s.model_dump() for s in saved]}
 
     @app.delete("/api/workflow-template")
-    async def delete_workflow_template(request: Request):
+    def delete_workflow_template(request: Request):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         eff_cfg, _, is_default = _resolve_request_scope(request)
         stages = cur_runner.reset_workflow_template(project_key=_template_key_for_scope(eff_cfg, is_default))
         return {"reset": True, "stages": [s.model_dump() for s in stages]}
 
     @app.delete("/api/runs/{run_id}")
-    async def delete_run(run_id: str):
+    def delete_run(run_id: str):
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]
         if not cur_runner.delete_run(run_id):
             raise HTTPException(status_code=404, detail="Run not found")
         return {"deleted": True, "run_id": run_id}
 
     @app.get("/api/runs/{run_id}/attachments/{filename}")
-    async def get_attachment(run_id: str, filename: str):
+    def get_attachment(run_id: str, filename: str):
         if "/" in filename or "\\" in filename or ".." in filename:
             raise HTTPException(status_code=400, detail="Invalid filename")
         cur_runner: WorkflowRunner = state["runner"]  # type: ignore[assignment]

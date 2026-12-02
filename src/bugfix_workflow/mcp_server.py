@@ -108,9 +108,17 @@ mcp = MCPServer("ha-auto-bugfix")
 
 @lru_cache(maxsize=1)
 def _get_asgi_app():
-    os.chdir(REPO_ROOT)
     settings = get_settings(env_file=REPO_ROOT / ".env")
     return create_app(settings=settings, env_path=REPO_ROOT / ".env")
+
+
+@lru_cache(maxsize=1)
+def _get_asgi_client() -> httpx.AsyncClient:
+    app = _get_asgi_app()
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://bugfix.local",
+    )
 
 
 _HTML_CACHE: dict[tuple[str, int, int], str] = {}
@@ -131,18 +139,19 @@ def bugfix_app_html() -> str:
         else REPO_ROOT / "src/bugfix_workflow/web/static/index.html"
     )
     bridge_path = PLUGIN_ROOT / "mcp-bridge/dist/bridge.iife.js"
+    bridge_mtime = bridge_path.stat().st_mtime_ns if bridge_path.is_file() else 0
     cache_key = (
         str(html_path),
         html_path.stat().st_mtime_ns,
-        bridge_path.stat().st_mtime_ns,
+        bridge_mtime,
     )
     cached = _HTML_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     html = html_path.read_text(encoding="utf-8")
-    bridge_js = bridge_path.read_text(encoding="utf-8")
-    bridge_script = f"<script>\n{bridge_js}\n</script>\n"
+    bridge_js = bridge_path.read_text(encoding="utf-8") if bridge_path.is_file() else ""
+    bridge_script = f"<script>\n{bridge_js}\n</script>\n" if bridge_js else ""
 
     head_end = html.find("</head>")
     if head_end != -1:
@@ -153,7 +162,8 @@ def bugfix_app_html() -> str:
     marker = "<script>"
     idx = html.find(marker)
     result = html[:idx] + bridge_script + html[idx:] if idx != -1 else bridge_script + html
-    _HTML_CACHE.clear()
+    if len(_HTML_CACHE) >= 4:
+        _HTML_CACHE.clear()
     _HTML_CACHE[cache_key] = result
     return result
 
@@ -207,7 +217,6 @@ async def bugfix_api(
             is_error=True,
         )
 
-    app = _get_asgi_app()
     req_headers = dict(headers or {})
     req_kwargs: dict[str, Any] = {}
 
@@ -249,9 +258,8 @@ async def bugfix_api(
         else:
             req_kwargs["content"] = str(body_text).encode("utf-8")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://bugfix.local") as client:
-        resp = await client.request(method.upper(), path, headers=req_headers, **req_kwargs)
+    client = _get_asgi_client()
+    resp = await client.request(method.upper(), path, headers=req_headers, **req_kwargs)
 
     content_type = resp.headers.get("content-type", "application/json")
     is_text = (

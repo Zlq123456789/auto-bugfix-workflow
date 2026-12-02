@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -84,6 +85,8 @@ class JiraClient:
 
     def get_quick_filter_jql(self) -> str | None:
         """Fetch JQL of the configured Agile quick filter; return None if unavailable."""
+        if self.settings.jira_board_id <= 0 or self.settings.jira_quick_filter_id <= 0:
+            return None
         url = f"/rest/agile/1.0/board/{self.settings.jira_board_id}/quickfilter/{self.settings.jira_quick_filter_id}"
         try:
             resp = self._client.get(url)
@@ -98,7 +101,10 @@ class JiraClient:
         return query or None
 
     def _build_my_issues_jql(self) -> str:
-        project_clause = f"project = {self.settings.jira_project_key}"
+        clean_key = self.settings.jira_project_key.strip()
+        if not clean_key:
+            raise JiraClientError("未配置 Jira 项目 Key (JIRA_PROJECT_KEY)，无法查询问题列表")
+        project_clause = f"project = {clean_key}"
         quick_jql = self.get_quick_filter_jql()
         if quick_jql:
             return f"({project_clause}) AND ({quick_jql}) ORDER BY updated DESC"
@@ -145,14 +151,38 @@ class JiraClient:
             )
         return issues
 
+    def _is_same_origin(self, url: str) -> bool:
+        parsed_url = urlparse(url)
+        if not parsed_url.netloc:
+            return True
+        parsed_base = urlparse(self.base_url)
+        return (
+            parsed_url.scheme.lower() == parsed_base.scheme.lower()
+            and parsed_url.netloc.lower() == parsed_base.netloc.lower()
+        )
+
     def _download_attachment(self, url: str) -> bytes | None:
+        def _stream_read(client: httpx.Client) -> bytes | None:
+            with client.stream("GET", url) as resp:
+                if resp.is_error:
+                    return None
+                content_len = resp.headers.get("content-length")
+                if content_len and content_len.isdigit() and int(content_len) > MAX_IMAGE_BYTES:
+                    return None
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > MAX_IMAGE_BYTES:
+                        return None
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
         try:
-            resp = self._client.get(url)
-            if resp.is_error:
-                return None
-            if len(resp.content) > MAX_IMAGE_BYTES:
-                return None
-            return resp.content
+            if self._is_same_origin(url):
+                return _stream_read(self._client)
+            with httpx.Client(timeout=self._client.timeout, follow_redirects=False) as anon_client:
+                return _stream_read(anon_client)
         except httpx.HTTPError:
             return None
 

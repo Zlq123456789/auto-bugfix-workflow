@@ -32,6 +32,15 @@ def _truncate(text: str, limit: int) -> str:
     return text[:limit].rstrip() + "\n... [truncated]"
 
 
+def discover_available_rules(repo_path: Path) -> list[str]:
+    """Discover all *.mdc rule filenames under repo_path/.cursor/rules sorted by name."""
+    rules_dir = repo_path / ".cursor" / "rules"
+    if not rules_dir.is_dir():
+        return list(AVAILABLE_RULES)
+    found = sorted(p.name for p in rules_dir.glob("*.mdc") if p.is_file())
+    return found or list(AVAILABLE_RULES)
+
+
 def load_project_rules(
     repo_path: Path,
     matched_rules: list[str] | None = None,
@@ -54,17 +63,22 @@ def load_project_rules(
         remaining -= len(sections[-1])
         loaded.append("GEMINI.md")
 
-    requested = list(dict.fromkeys([*(matched_rules or []), *DEFAULT_RULES]))
     rules_dir = repo_path / ".cursor" / "rules"
+    available_on_disk = discover_available_rules(repo_path) if rules_dir.is_dir() else []
+    fallback_defaults = [r for r in DEFAULT_RULES if r in available_on_disk]
+    if not fallback_defaults and available_on_disk:
+        fallback_defaults = available_on_disk[:3]
+    requested = list(dict.fromkeys([*(matched_rules or []), *fallback_defaults]))
 
+    resolved_rules_dir = rules_dir.resolve() if rules_dir.is_dir() else None
     for name in requested:
-        if remaining <= 200:
+        if remaining <= 200 or resolved_rules_dir is None:
             break
         clean_name = Path(name).name
-        if clean_name not in AVAILABLE_RULES:
+        if not clean_name.endswith(".mdc"):
             continue
-        rule_file = rules_dir / clean_name
-        if not rule_file.is_file():
+        rule_file = (resolved_rules_dir / clean_name).resolve()
+        if rule_file.parent != resolved_rules_dir or not rule_file.is_file():
             continue
         raw = rule_file.read_text(encoding="utf-8", errors="ignore")
         capped = _truncate(raw, min(per_file_char_cap, remaining))

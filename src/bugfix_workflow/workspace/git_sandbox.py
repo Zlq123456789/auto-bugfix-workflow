@@ -13,15 +13,24 @@ class GitSandboxError(RuntimeError):
     """Raised when git worktree or commit/push operations fail."""
 
 
-def _run_git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+def _run_git(
+    cwd: Path,
+    *args: str,
+    check: bool = True,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitSandboxError(f"git {' '.join(args)} timed out after {timeout}s") from exc
     if check and proc.returncode != 0:
         msg = proc.stderr.strip() or proc.stdout.strip() or f"git {' '.join(args)} failed"
         raise GitSandboxError(msg)
@@ -179,7 +188,10 @@ class GitSandbox:
         self.worktree_root.mkdir(parents=True, exist_ok=True)
         worktree_dir = self.worktree_root / run_id
         if worktree_dir.exists():
-            shutil.rmtree(worktree_dir, ignore_errors=True)
+            _run_git(self.repo_path, "worktree", "remove", "--force", str(worktree_dir), check=False)
+            if worktree_dir.exists():
+                shutil.rmtree(worktree_dir, ignore_errors=True)
+        _run_git(self.repo_path, "worktree", "prune", check=False)
 
         if reuse_existing:
             start_ref = self._resolve_reuse_start_ref(branch_name)
@@ -305,7 +317,15 @@ class GitSandbox:
             if rel in changed:
                 p = wt / rel
                 if p.is_file():
-                    content = p.read_text(encoding="utf-8", errors="replace")
+                    raw_bytes = p.read_bytes()
+                    if b"\x00" in raw_bytes[:8192]:
+                        untracked_parts.append(f"--- /dev/null\n+++ b/{rel}\n[binary file omitted, {len(raw_bytes)} bytes]")
+                        continue
+                    max_preview_bytes = 65536
+                    truncated = len(raw_bytes) > max_preview_bytes
+                    content = raw_bytes[:max_preview_bytes].decode("utf-8", errors="replace")
+                    if truncated:
+                        content += f"\n... [truncated {len(raw_bytes) - max_preview_bytes} bytes]"
                     untracked_parts.append(f"--- /dev/null\n+++ b/{rel}\n{content}")
         combined = tracked_diff
         if untracked_parts:

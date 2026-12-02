@@ -80,6 +80,10 @@ class Settings(BaseSettings):
     run_unit_test: bool = Field(default=False)
     dry_run: bool = Field(default=True)
     post_jira_comment: bool = Field(default=False)
+    web_url: str = Field(default="http://127.0.0.1:8765")
+    plugin_root: Path = Field(
+        default_factory=lambda: Path.home() / ".gemini/config/plugins/ha-auto-bugfix"
+    )
 
     @property
     def gemini_configured(self) -> bool:

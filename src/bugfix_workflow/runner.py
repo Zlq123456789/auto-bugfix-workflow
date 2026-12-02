@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -11,7 +12,12 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import AsyncIterator, Callable
+from typing import AsyncIterator, Callable, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from bugfix_workflow.config import Settings
 from bugfix_workflow.graph import (
@@ -21,7 +27,7 @@ from bugfix_workflow.graph import (
     resume_workflow,
     run_workflow,
 )
-from bugfix_workflow.project_context import record_matches_project
+from bugfix_workflow.project_context import ids_match_project
 from bugfix_workflow.models import (
     DEFAULT_STAGE_META,
     PIPELINE_STAGES,
@@ -144,6 +150,7 @@ class WorkflowRunner:
         self._deps_factory = deps_factory
         self._checkpointer = create_workflow_checkpointer()
         self._lock = threading.RLock()
+        self._thread_locks = threading.local()
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[WorkflowEvent | None]]]] = {}
 
     def _run_folder(self, run_id: str) -> Path:
@@ -161,15 +168,71 @@ class WorkflowRunner:
         tmp_path.write_text(content, encoding="utf-8")
         tmp_path.replace(target)
 
+    @contextlib.contextmanager
+    def _file_lock(self, lock_path: Path) -> Iterator[None]:
+        """Acquire a re-entrant (per-thread) advisory cross-process file lock."""
+        if fcntl is None:
+            yield
+            return
+        held: set[Path] | None = getattr(self._thread_locks, "held", None)
+        if held is None:
+            held = set()
+            self._thread_locks.held = held
+        resolved = lock_path.resolve()
+        if resolved in held:
+            yield
+            return
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        with resolved.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            held.add(resolved)
+            try:
+                yield
+            finally:
+                held.discard(resolved)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def update_settings(self, settings: Settings) -> None:
+        """Update active settings in-place without dropping SSE subscribers or checkpointer state."""
+        with self._lock:
+            self.settings = settings
+            self.runs_dir = settings.runs_dir
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write_record_files(self, folder: Path, record: RunRecord) -> None:
+        self._atomic_write_text(folder / "state.json", record.model_dump_json(indent=2))
+        diff_path = folder / "patch.diff"
+        if record.diff_text:
+            self._atomic_write_text(diff_path, record.diff_text)
+        elif diff_path.is_file():
+            diff_path.unlink(missing_ok=True)
+        if record.report_markdown:
+            self._atomic_write_text(folder / "report.md", record.report_markdown)
+
+    def mutate_run(
+        self,
+        run_id: str,
+        mutator: Callable[[RunRecord], RunRecord | None],
+    ) -> RunRecord | None:
+        """Atomically load, mutate, and persist a RunRecord under thread and file locks."""
+        with self._lock:
+            folder = self._run_folder(run_id)
+            with self._file_lock(folder / ".state.lock"):
+                rec = self.get_run(run_id)
+                if not rec:
+                    return None
+                updated = mutator(rec)
+                if updated is None:
+                    return rec
+                self._write_record_files(folder, updated)
+                return updated
+
     def save_record(self, record: RunRecord) -> None:
         """Persist state.json, patch.diff, and report.md atomically for a run."""
         with self._lock:
             folder = self._run_folder(record.run_id)
-            self._atomic_write_text(folder / "state.json", record.model_dump_json(indent=2))
-            if record.diff_text:
-                self._atomic_write_text(folder / "patch.diff", record.diff_text)
-            if record.report_markdown:
-                self._atomic_write_text(folder / "report.md", record.report_markdown)
+            with self._file_lock(folder / ".state.lock"):
+                self._write_record_files(folder, record)
 
     def get_run(self, run_id: str) -> RunRecord | None:
         root = self.runs_dir.resolve()
@@ -198,24 +261,35 @@ class WorkflowRunner:
         eff_default_id = default_project_id or self.settings.antigravity_target_project_id
         eff_default_repo = default_repo_path if default_repo_path is not None else self.settings.target_repo_path
         has_filter = bool((project_id or "").strip() or str(repo_path or "").strip())
-        records: list[RunRecord] = []
+        candidates: list[tuple[str, Path, dict[str, object]]] = []
         for state_file in self.runs_dir.glob("*/state.json"):
             try:
-                rec = RunRecord.model_validate_json(state_file.read_text(encoding="utf-8"))
-                rec = _normalize_record(rec, state_file.parent)
-                if has_filter and not record_matches_project(
-                    rec,
+                raw = json.loads(state_file.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                if has_filter and not ids_match_project(
+                    str(raw.get("project_id") or ""),
+                    str(raw.get("repo_path") or ""),
                     project_id=project_id,
                     repo_path=repo_path,
                     default_project_id=eff_default_id,
                     default_repo_path=eff_default_repo,
                 ):
                     continue
-                records.append(rec)
+                candidates.append((str(raw.get("created_at") or ""), state_file.parent, raw))
             except Exception:  # noqa: BLE001
                 continue
-        records.sort(key=lambda r: r.created_at, reverse=True)
-        return records[:limit]
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        records: list[RunRecord] = []
+        for _ts, folder, raw in candidates:
+            if len(records) >= limit:
+                break
+            try:
+                rec = RunRecord.model_validate(raw)
+                records.append(_normalize_record(rec, folder))
+            except Exception:  # noqa: BLE001
+                continue
+        return records
 
     def delete_run(self, run_id: str) -> bool:
         """Delete a persisted run folder safely."""
@@ -633,10 +707,9 @@ class WorkflowRunner:
     def mark_run_auto_claim(self, run_id: str, enabled: bool = True) -> RunRecord | None:
         """Toggle auto_claim on an existing ready run so the live watcher picks it up."""
         ev: WorkflowEvent | None = None
-        with self._lock:
-            rec = self.get_run(run_id)
-            if not rec:
-                return None
+
+        def _apply(rec: RunRecord) -> RunRecord:
+            nonlocal ev
             now = utc_now_iso()
             rec.updated_at = now
             rec.options.auto_claim = enabled
@@ -659,8 +732,10 @@ class WorkflowRunner:
                     message="已加入客户端自动认领队列，等待客户端监听认领。",
                 )
                 rec.events.append(ev)
-            self.save_record(rec)
-        if ev is not None:
+            return rec
+
+        rec = self.mutate_run(run_id, _apply)
+        if rec is not None and ev is not None:
             self._publish(run_id, ev)
         return rec
 
@@ -679,7 +754,7 @@ class WorkflowRunner:
         """Atomically claim one ready run and transition it to running -> rules."""
         ev: WorkflowEvent | None = None
         claimed_rec: RunRecord | None = None
-        with self._lock:
+        with self._lock, self._file_lock(self.runs_dir.resolve() / ".claim.lock"):
             target: RunRecord | None = None
             if run_id:
                 cand = self.get_run(run_id)
@@ -758,11 +833,10 @@ class WorkflowRunner:
         output_log: str | None = None,
     ) -> RunRecord | None:
         """Update stage status, run status, diff, and broadcast SSE event."""
-        with self._lock:
-            rec = self.get_run(run_id)
-            if not rec:
-                return None
+        ev: WorkflowEvent | None = None
 
+        def _apply(rec: RunRecord) -> RunRecord:
+            nonlocal ev
             now = utc_now_iso()
             rec.updated_at = now
 
@@ -798,7 +872,6 @@ class WorkflowRunner:
             if error is not None:
                 rec.error = error
 
-            ev: WorkflowEvent | None = None
             if message:
                 ev = WorkflowEvent(
                     timestamp=now,
@@ -807,8 +880,11 @@ class WorkflowRunner:
                     message=message,
                 )
                 rec.events.append(ev)
+            return rec
 
-            self.save_record(rec)
+        rec = self.mutate_run(run_id, _apply)
+        if not rec:
+            return None
         if ev is not None:
             self._publish(run_id, ev)
         if rec.status in ("completed", "handoff", "failed"):
@@ -900,6 +976,11 @@ class WorkflowRunner:
         if final_rec.status == "waiting_input" and final_rec.events:
             self._publish(run_id, final_rec.events[-1])
         elif final_rec.status in ("completed", "handoff", "failed"):
+            if hasattr(self._checkpointer, "delete_thread"):
+                try:
+                    self._checkpointer.delete_thread(run_id)
+                except Exception:  # noqa: BLE001
+                    pass
             self._publish(run_id, None)
 
     def start_run_background(

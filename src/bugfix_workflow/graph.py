@@ -42,7 +42,7 @@ from bugfix_workflow.workspace.git_sandbox import (
     make_branch_name,
 )
 from bugfix_workflow.workspace.repo_tools import build_repo_tools
-from bugfix_workflow.workspace.rules_loader import AVAILABLE_RULES, load_project_rules
+from bugfix_workflow.workspace.rules_loader import discover_available_rules, load_project_rules
 from bugfix_workflow.workspace.verifier import run_verification
 
 def create_workflow_checkpointer() -> InMemorySaver:
@@ -320,10 +320,11 @@ def _build_compiled_graph(
         events = _emit(state.get("events", []), "triage", "正在进行多模态问题分析与规则路由", callback=cb)
         current_bug = state["bug"]
         llm = llm_factory(True)
+        available_rules = discover_available_rules(settings.target_repo_path)
         prompt = (
-            "你是前端 Vue3/TypeScript 项目的资深排障工程师。请结合文字与截图（如有）分析 Bug，"
+            f"你是目标项目（{settings.target_repo_path.name}）的资深排障工程师。请结合文字与截图（如有）分析 Bug，"
             "判断可能需要搜索的模块关键词，并从以下可选规则文件名中选择最相关的 `.cursor/rules/*.mdc`：\n"
-            + "\n".join(f"- {r}" for r in AVAILABLE_RULES)
+            + "\n".join(f"- {r}" for r in available_rules)
         )
         msg = build_multimodal_message(
             f"{prompt}\n\n{_format_bug_context(current_bug)}",
@@ -391,10 +392,10 @@ def _build_compiled_graph(
         read_tools = build_repo_tools(wt_path, allow_write=False)
 
         sys_prompt = (
-            "你是负责修复 ha-car-factory-web（JeecgBoot Vue3 + TS）的前端工程师。"
-            "请先使用 search_code、list_files、read_file 工具定位与 Bug 相关的页面/组件/API 文件，"
+            f"你是负责修复 {settings.target_repo_path.name} 的工程师。"
+            "请先使用 search_code、list_files、read_file 工具定位与 Bug 相关的页面/组件/模块/API 文件，"
             "并注意检查同级目录下是否存在 NOTES.md。"
-            "只基于实际读取到的代码给出根因分析与最小修改方案，禁止猜测字段或组件名。\n\n"
+            "只基于实际读取到的代码给出根因分析与最小修改方案，禁止猜测字段或符号名。\n\n"
             "决策规则：\n"
             "- 若根因唯一明确且只有一种最小改法，请将 needs_user_choice 设为 false，直接填写 target_files 与 steps。\n"
             "- 若存在 2 种以上差异明显的修复方向（例如调整前端展示 vs 调整请求参数、局部兼容 vs 组件逻辑调整）、涉及高风险改动或需求存在歧义，请将 needs_user_choice 设为 true，填写 choice_question，并在 candidate_options 中提供 2~4 个候选方向供用户拍板。\n\n"
@@ -406,14 +407,23 @@ def _build_compiled_graph(
             f"建议搜索关键词：{', '.join(triage.suspected_areas) if triage else ''}\n"
             "请检索并阅读相关文件后，总结根因、涉及的文件路径以及精确的修改步骤；若存在多种可行方向请一并列出供用户选择。"
         )
+        step_events: list[WorkflowEvent] = []
+
+        def _on_locate_step(info: str) -> None:
+            ev = WorkflowEvent(node="locate_and_plan", level="info", message=info)
+            step_events.append(ev)
+            if cb:
+                cb(ev)
+
         investigation = run_react_tool_loop(
             llm,
             read_tools,
             sys_prompt,
             build_multimodal_message(user_text, current_bug.images),
             max_steps=settings.max_agent_steps,
-            on_step=lambda info: _emit(events, "locate_and_plan", info, callback=cb),
+            on_step=_on_locate_step,
         )
+        events = [*events, *step_events]
         plan = invoke_structured(
             llm,
             FixPlan,
@@ -541,9 +551,9 @@ def _build_compiled_graph(
         feedback_text = ("\n\n".join(feedback_parts)) if feedback_parts else "首次修复，请严格按方案执行最小改动。"
 
         sys_prompt = (
-            "你是修复 ha-car-factory-web Bug 的前端工程师。请使用 read_file、edit_file、write_file 完成最小修改，"
-            "严守 GEMINI.md 和 .cursor/rules 硬约束（如 BasicTable/BasicForm/renderDictColor/createConfirm，"
-            "不做无关重构，不伪造字段）。修改后可用 get_git_diff 复查。\n\n"
+            f"你是修复 {settings.target_repo_path.name} Bug 的工程师。请使用 read_file、edit_file、write_file 完成最小修改，"
+            "严守 GEMINI.md 和 .cursor/rules 硬约束（不做无关重构，不伪造字段）。"
+            "修改后可用 get_git_diff 复查。\n\n"
             f"项目规则：\n{state.get('rules_context', '')[:16000]}"
         )
         user_text = (
@@ -553,14 +563,23 @@ def _build_compiled_graph(
             f"修改步骤：\n" + "\n".join(f"- {s}" for s in (plan.steps if plan else [])) + "\n\n"
             f"反馈与上下文：\n{feedback_text}"
         )
+        patch_step_events: list[WorkflowEvent] = []
+
+        def _on_patch_step(info: str) -> None:
+            ev = WorkflowEvent(node="patch", level="info", message=info)
+            patch_step_events.append(ev)
+            if cb:
+                cb(ev)
+
         run_react_tool_loop(
             llm,
             write_tools,
             sys_prompt,
             build_multimodal_message(user_text, current_bug.images),
             max_steps=settings.max_agent_steps,
-            on_step=lambda info: _emit(events, "patch", info, callback=cb),
+            on_step=_on_patch_step,
         )
+        events = [*events, *patch_step_events]
         changed = sandbox.get_changed_files()
         diff_text = sandbox.get_diff()
         events = _emit(

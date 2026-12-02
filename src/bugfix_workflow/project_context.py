@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -76,22 +78,23 @@ def is_default_project_context(
     return False
 
 
-def record_matches_project(
-    rec: RunRecord,
+def ids_match_project(
+    rec_project_id: str,
+    rec_repo_path: str,
     *,
     project_id: str = "",
     repo_path: str | Path | None = None,
     default_project_id: str = "",
     default_repo_path: str | Path | None = None,
 ) -> bool:
-    """Check whether a RunRecord belongs to the requested project (isolating legacy runs to default project)."""
+    """Check whether raw project_id/repo_path metadata belongs to the requested project."""
     req_id = (project_id or "").strip()
     req_repo = normalize_repo_path(repo_path)
     if not req_id and not req_repo:
         return True
 
-    rec_id = (rec.project_id or "").strip()
-    rec_repo = normalize_repo_path(rec.repo_path)
+    rec_id = (rec_project_id or "").strip()
+    rec_repo = normalize_repo_path(rec_repo_path)
     if rec_id or rec_repo:
         if req_id and rec_id and req_id == rec_id:
             return True
@@ -107,6 +110,25 @@ def record_matches_project(
     if req_repo and def_repo and req_repo == def_repo:
         return True
     return False
+
+
+def record_matches_project(
+    rec: RunRecord,
+    *,
+    project_id: str = "",
+    repo_path: str | Path | None = None,
+    default_project_id: str = "",
+    default_repo_path: str | Path | None = None,
+) -> bool:
+    """Check whether a RunRecord belongs to the requested project (isolating legacy runs to default project)."""
+    return ids_match_project(
+        rec.project_id,
+        rec.repo_path,
+        project_id=project_id,
+        repo_path=repo_path,
+        default_project_id=default_project_id,
+        default_repo_path=default_repo_path,
+    )
 
 
 def _profiles_file(runs_dir: Path) -> Path:
@@ -216,43 +238,74 @@ def register_known_projects(
         save_project_profiles(runs_dir, profiles)
 
 
+_GIT_PROBE_TTL_SECONDS = 10.0
+_GIT_PROBE_LOCK = threading.Lock()
+_GITLAB_PATH_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_DEFAULT_BRANCH_CACHE: dict[str, tuple[float, tuple[str, str]]] = {}
+
+
 def _infer_gitlab_project_path(repo_path: Path, gitlab_base_url: str) -> str:
     """Infer GitLab owner/repo path from git origin remote if it matches gitlab_base_url."""
     if not (repo_path / ".git").exists():
         return ""
-    proc = subprocess.run(
-        ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode != 0:
+    cache_key = (normalize_repo_path(repo_path), gitlab_base_url.strip())
+    now = time.monotonic()
+    with _GIT_PROBE_LOCK:
+        cached = _GITLAB_PATH_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _GIT_PROBE_TTL_SECONDS:
+            return cached[1]
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
         return ""
-    remote_url = proc.stdout.strip()
-    if not remote_url:
-        return ""
-    base_host = re.sub(r"^https?://", "", gitlab_base_url.strip()).split("/")[0].split(":")[0].lower()
-    if base_host and base_host not in remote_url.lower():
-        return ""
-    m = re.match(r"^(?:https?://[^/]+/|ssh://[^/]+/|[^@]+@[^:]+:)(.+?)(?:\.git)?/?$", remote_url)
-    return m.group(1).strip("/") if m else ""
+    result = ""
+    if proc.returncode == 0:
+        remote_url = proc.stdout.strip()
+        if remote_url:
+            base_host = re.sub(r"^https?://", "", gitlab_base_url.strip()).split("/")[0].split(":")[0].lower()
+            if not base_host or base_host in remote_url.lower():
+                m = re.match(r"^(?:https?://[^/]+/|ssh://[^/]+/|[^@]+@[^:]+:)(.+?)(?:\.git)?/?$", remote_url)
+                result = m.group(1).strip("/") if m else ""
+    with _GIT_PROBE_LOCK:
+        if len(_GITLAB_PATH_CACHE) >= 64:
+            _GITLAB_PATH_CACHE.clear()
+        _GITLAB_PATH_CACHE[cache_key] = (now, result)
+    return result
 
 
 def _infer_default_branches(repo_path: Path) -> tuple[str, str]:
     """Infer sensible (commit_branch, base_branch) from a repository's actual git branches."""
+    cache_key = normalize_repo_path(repo_path)
+    now = time.monotonic()
+    with _GIT_PROBE_LOCK:
+        cached = _DEFAULT_BRANCH_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _GIT_PROBE_TTL_SECONDS:
+            return cached[1]
     branches, current_branch = list_repo_branches(repo_path)
     if not branches and not current_branch:
-        return "", ""
-    base_branch = ""
-    for cand in ("dev", "main", "master", current_branch):
-        if cand and cand in branches:
-            base_branch = cand
-            break
-    if not base_branch and branches:
-        base_branch = branches[0]
-    commit_branch = current_branch or base_branch
-    return commit_branch, base_branch
+        result = ("", "")
+    else:
+        base_branch = ""
+        for cand in ("dev", "main", "master", current_branch):
+            if cand and cand in branches:
+                base_branch = cand
+                break
+        if not base_branch and branches:
+            base_branch = branches[0]
+        commit_branch = current_branch or base_branch
+        result = (commit_branch, base_branch)
+    with _GIT_PROBE_LOCK:
+        if len(_DEFAULT_BRANCH_CACHE) >= 64:
+            _DEFAULT_BRANCH_CACHE.clear()
+        _DEFAULT_BRANCH_CACHE[cache_key] = (now, result)
+    return result
 
 
 def parse_project_context_header(raw_header: str | None) -> ProjectContext:

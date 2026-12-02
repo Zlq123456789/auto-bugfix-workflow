@@ -243,6 +243,8 @@ def start_web(
     from bugfix_workflow.web.app import create_app
 
     console.print(f"[green]Web 控制台已启动: http://{host}:{port}[/green]")
+    connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    os.environ.setdefault("BUGFIX_WEB_URL", f"http://{connect_host}:{port}")
     uvicorn.run(create_app(get_settings()), host=host, port=port)
 
 
@@ -418,8 +420,9 @@ def _report_progress(
         "output_log": output_log,
     }
     try:
+        web_base = (os.environ.get("BUGFIX_WEB_URL") or settings.web_url).rstrip("/")
         httpx.post(
-            f"http://127.0.0.1:8765/api/runs/{run_id}/progress",
+            f"{web_base}/api/runs/{run_id}/progress",
             json=payload,
             timeout=1.0,
         )
@@ -744,7 +747,7 @@ def _format_claimed_payload(settings: Settings, rec_dict: dict[str, object]) -> 
         "attachments": atts,
         "commit_branch": opts.get("commit_branch") or settings.target_commit_branch,
         "submit_mr": bool(opts.get("submit_mr", False)),
-        "run_typecheck": bool(opts.get("run_typecheck", True)),
+        "run_typecheck": bool(opts.get("run_typecheck", False)),
         "post_jira_comment": bool(opts.get("post_jira_comment", False)),
         "antigravity_prompt": rec_dict.get("antigravity_prompt") or "",
     }
@@ -769,7 +772,8 @@ def _claim_via_api_or_disk(
         "repo_path": repo_path,
     }
     try:
-        resp = httpx.post("http://127.0.0.1:8765/api/runs/claim", json=payload, timeout=1.5)
+        web_base = (os.environ.get("BUGFIX_WEB_URL") or settings.web_url).rstrip("/")
+        resp = httpx.post(f"{web_base}/api/runs/claim", json=payload, timeout=1.5)
         if resp.status_code == 200:
             data = resp.json()
             if data.get("claimed") and isinstance(data.get("run"), dict):

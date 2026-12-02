@@ -88,6 +88,7 @@ def build_node_ai_prompt(cfg: Settings, rec: RunRecord, stage: StageProgress) ->
     )
     changed_hint = ", ".join(rec.changed_files) if rec.changed_files else "暂无"
     rule_text = stage.instruction.strip() or stage.description.strip() or stage.label
+    ops_script = cfg.plugin_root / "skills" / "ha-auto-bugfix" / "scripts" / "bugfix_ops.sh"
 
     return (
         f"请执行指定流程节点任务（run_id={rec.run_id}，节点={stage.key} / {stage.label}）：\n"
@@ -98,10 +99,10 @@ def build_node_ai_prompt(cfg: Settings, rec: RunRecord, stage: StageProgress) ->
         f"   {img_hint}\n"
         f"3. 节点任务与规则要求：\n{rule_text}\n"
         f"4. 开始前请先运行：\n"
-        f"   /Users/zlq/.gemini/config/plugins/ha-auto-bugfix/skills/ha-auto-bugfix/scripts/bugfix_ops.sh step-update "
+        f"   {ops_script} step-update "
         f"--run-id {rec.run_id} --stage {stage.key} --stage-status running --message \"正在执行 {stage.label}\"\n"
         f"5. 完成后请务必上报结果（并附简要输出日志）：\n"
-        f"   /Users/zlq/.gemini/config/plugins/ha-auto-bugfix/skills/ha-auto-bugfix/scripts/bugfix_ops.sh step-update "
+        f"   {ops_script} step-update "
         f"--run-id {rec.run_id} --stage {stage.key} --stage-status done --message \"{stage.label} 已完成\" --output-log \"<执行结果摘要>\""
     )
 

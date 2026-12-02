@@ -66,16 +66,16 @@ def start_injector() -> str:
         return "already running"
     try:
         _LOG.parent.mkdir(parents=True, exist_ok=True)
-        log = _LOG.open("ab")
-        subprocess.Popen(  # noqa: S603 - fixed, plugin-owned script
-            ["/bin/sh", str(runner)],
-            cwd=str(directory),
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
-            start_new_session=True,
-            close_fds=True,
-        )
+        with _LOG.open("ab") as log:
+            subprocess.Popen(  # noqa: S603 - fixed, plugin-owned script
+                ["/bin/sh", str(runner)],
+                cwd=str(directory),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+                close_fds=True,
+            )
         return "started"
     except Exception as exc:  # pragma: no cover - defensive
         return f"failed: {exc}"
