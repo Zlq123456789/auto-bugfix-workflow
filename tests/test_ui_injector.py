@@ -256,7 +256,7 @@ console.log(JSON.stringify({{
     data = json.loads(proc.stdout)
     assert data["mountRes"] == "mounted"
     assert data["secondRes"] == "already"
-    assert data["version"] == "8"
+    assert data["version"] == "9"
     assert data["staleStillPresent"] is False
     assert data["sidebarClicked"] is False
     assert data["replace"] is True
@@ -479,7 +479,7 @@ console.log(JSON.stringify({{ replies, submitted, inputFired: Boolean(ce.inputFi
         {
             "type": "ha-bugfix:draft-bridge-pong",
             "requestId": "p1",
-            "version": "8",
+            "version": "9",
             "hasComposer": True,
         },
         {
@@ -488,6 +488,148 @@ console.log(JSON.stringify({{ replies, submitted, inputFired: Boolean(ce.inputFi
             "ok": True,
             "error": "",
         },
+    ]
+
+
+def test_inject_js_draft_bridge_does_not_duplicate_when_paste_updates_async():
+    harness = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const src = fs.readFileSync({json.dumps(str(INJECT_JS))}, 'utf8');
+
+function makeEl(tag) {{
+  return {{
+    tagName: tag.toUpperCase(),
+    id: '',
+    attrs: {{}},
+    children: [],
+    parentNode: null,
+    parentElement: null,
+    listeners: {{}},
+    textContent: '',
+    innerText: '',
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
+    addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+    dispatchEvent(ev) {{
+      if (ev && ev.type === 'paste') {{
+        ev.preventDefault();
+        const pasted = ev.clipboardData.getData('text/plain');
+        queueMicrotask(() => {{
+          this.textContent += pasted;
+        }});
+        return false;
+      }}
+      if (ev && ev.type === 'input') this.inputFired = true;
+      return true;
+    }},
+    focus() {{}},
+    getBoundingClientRect() {{ return {{ width: 320, height: 48 }}; }},
+    appendChild(child) {{ child.parentNode = this; child.parentElement = this; this.children.push(child); return child; }},
+    removeChild(child) {{ this.children = this.children.filter(c => c !== child); }},
+    querySelector(sel) {{
+      if (sel === ':scope > div') return this.children.find(c => c.tagName === 'DIV') || null;
+      return null;
+    }},
+    closest() {{ return footer; }},
+  }};
+}}
+
+const footer = makeEl('div');
+const leftGroup = makeEl('div');
+footer.appendChild(leftGroup);
+
+const ce = makeEl('div');
+const submitted = [];
+let execCommandCalls = 0;
+const box = {{
+  submit() {{
+    submitted.push(ce.textContent);
+  }},
+}};
+ce.__reactFiber$test = {{
+  tag: 10,
+  memoizedProps: {{ value: {{ inputBoxRef: {{ current: box }} }} }},
+  return: null,
+}};
+
+const doc = {{
+  body: makeEl('body'),
+  createElement: makeEl,
+  execCommand() {{
+    execCommandCalls += 1;
+    return true;
+  }},
+  getElementById(id) {{ return leftGroup.children.find(c => c.id === id) || null; }},
+  querySelectorAll(sel) {{
+    if (sel === '[data-agent-composer-root]') return [footer];
+    if (sel.includes('Message input')) return [ce];
+    return [];
+  }},
+  querySelector() {{ return null; }},
+}};
+
+const winListeners = {{}};
+const win = {{
+  location: {{ pathname: '/', search: '?project=p1', origin: 'https://127.0.0.1:62672' }},
+  addEventListener(type, fn) {{ (winListeners[type] ||= []).push(fn); }},
+  removeEventListener(type, fn) {{
+    winListeners[type] = (winListeners[type] || []).filter(f => f !== fn);
+  }},
+}};
+
+function FakeClipboardEvent(type, init) {{
+  this.type = type;
+  this.clipboardData = init && init.clipboardData;
+  this.defaultPrevented = false;
+  this.preventDefault = () => {{ this.defaultPrevented = true; }};
+}}
+function FakeDataTransfer() {{
+  this._data = {{}};
+  this.setData = (k, v) => {{ this._data[k] = v; }};
+  this.getData = (k) => this._data[k] || '';
+}}
+
+const ctx = vm.createContext({{
+  window: win,
+  document: doc,
+  URLSearchParams,
+  ClipboardEvent: FakeClipboardEvent,
+  DataTransfer: FakeDataTransfer,
+  Event: function(type) {{ this.type = type; }},
+  history: {{ pushState() {{}} }},
+  PopStateEvent: function() {{}},
+  setTimeout,
+  clearTimeout,
+  queueMicrotask,
+}});
+
+vm.runInContext(src, ctx);
+const handler = winListeners.message[0];
+const replies = [];
+const fakeSource = {{ postMessage(msg) {{ replies.push(msg); }} }};
+
+handler({{
+  origin: 'null',
+  source: fakeSource,
+  data: {{ type: 'ha-bugfix:send-draft-message', requestId: 's_async', text: 'line1\\nline2' }},
+}});
+
+setTimeout(() => {{
+  console.log(JSON.stringify({{ submitted, execCommandCalls, replies }}));
+}}, 160);
+"""
+    proc = _run_node(harness)
+    data = json.loads(proc.stdout)
+    assert data["execCommandCalls"] == 0
+    assert data["submitted"] == ["line1\nline2"]
+    assert data["replies"] == [
+        {
+            "type": "ha-bugfix:send-draft-result",
+            "requestId": "s_async",
+            "ok": True,
+            "error": "",
+        }
     ]
 
 
@@ -1123,3 +1265,166 @@ vm.runInContext(src, ctx);
     assert data["draftSendMsg"]["runId"] == "run_draft_2"
     assert data["draftSendMsg"]["projectId"] == "p1"
     assert data["draftSendMsg"]["repoPath"] == "/repo/p1"
+
+
+def test_bridge_hydrates_existing_img_src_mutations_and_reopens():
+    bridge_dist = Path.home() / ".gemini/config/plugins/ha-auto-bugfix/mcp-bridge/dist/bridge.iife.js"
+    harness = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const src = fs.readFileSync({json.dumps(str(bridge_dist))}, 'utf8');
+
+const listeners = {{}};
+const apiFetchCalls = [];
+let observerCallback = null;
+let observedArgs = null;
+let blobSeq = 0;
+
+function makeImg(initialSrc = '') {{
+  let _src = initialSrc;
+  return {{
+    nodeType: 1,
+    tagName: 'IMG',
+    dataset: {{}},
+    get src() {{ return _src; }},
+    set src(val) {{
+      _src = String(val ?? '');
+      if (observerCallback) {{
+        observerCallback([{{ type: 'attributes', target: this, attributeName: 'src' }}]);
+      }}
+    }},
+    getAttribute(name) {{ return name === 'src' ? _src : null; }},
+    removeAttribute(name) {{
+      if (name === 'src') {{
+        _src = '';
+        if (observerCallback) {{
+          observerCallback([{{ type: 'attributes', target: this, attributeName: 'src' }}]);
+        }}
+      }}
+    }},
+  }};
+}}
+
+const lightboxImg = makeImg('');
+const docEl = {{ dataset: {{}}, style: {{ colorScheme: '', setProperty() {{}} }}, setAttribute() {{}} }};
+const bodyEl = {{
+  nodeType: 1,
+  querySelectorAll() {{ return []; }},
+}};
+const doc = {{
+  documentElement: docEl,
+  body: bodyEl,
+  addEventListener() {{}},
+  querySelectorAll() {{ return []; }},
+  createElement() {{ return {{ style: {{}} }}; }},
+}};
+
+const parentWin = {{
+  postMessage(msg) {{
+    if (msg.method === 'ui/initialize') {{
+      queueMicrotask(() => {{
+        for (const fn of listeners.message || []) {{
+          fn({{
+            source: parentWin,
+            data: {{
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {{
+                protocolVersion: '2026-01-26',
+                hostCapabilities: {{ serverTools: {{}}, message: {{ text: {{}} }} }},
+                hostContext: {{ theme: 'dark' }},
+              }},
+            }},
+          }});
+        }}
+      }});
+      return;
+    }}
+    if (msg.method === 'tools/call' && msg.params && msg.params.name === 'bugfix_api') {{
+      apiFetchCalls.push(msg.params.arguments.path);
+      queueMicrotask(() => {{
+        for (const fn of listeners.message || []) {{
+          fn({{
+            source: parentWin,
+            data: {{
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {{
+                structuredContent: {{
+                  status: 200,
+                  content_type: 'image/png',
+                  body_base64: Buffer.from('PNGDATA').toString('base64'),
+                }},
+              }},
+            }},
+          }});
+        }}
+      }});
+    }}
+  }},
+}};
+
+const win = {{
+  parent: parentWin,
+  top: parentWin,
+  fetch: () => Promise.reject(new Error('orig fetch unused')),
+  addEventListener(type, fn) {{ (listeners[type] ||= []).push(fn); }},
+  removeEventListener(type, fn) {{ listeners[type] = (listeners[type] || []).filter(f => f !== fn); }},
+  dispatchEvent() {{}},
+  alert() {{}},
+}};
+
+const ctx = vm.createContext({{
+  window: win,
+  document: doc,
+  Headers,
+  Response,
+  Blob,
+  URL: {{
+    createObjectURL() {{ return `blob:mock/${{++blobSeq}}`; }},
+  }},
+  atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+  btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+  CustomEvent: function(name, opts) {{ this.type = name; this.detail = opts && opts.detail; }},
+  MutationObserver: function(cb) {{
+    observerCallback = cb;
+    return {{
+      observe(target, opts) {{ observedArgs = {{ hasTarget: target === bodyEl, opts }}; }},
+    }};
+  }},
+  setTimeout,
+  clearTimeout,
+  queueMicrotask,
+}});
+
+vm.runInContext(src, ctx);
+
+(async () => {{
+  await win.__AGY_MCP_APP__.ready;
+  lightboxImg.src = '/api/runs/r1/attachments/a.png';
+  await new Promise(r => setTimeout(r, 20));
+  const firstSrc = lightboxImg.src;
+
+  lightboxImg.removeAttribute('src');
+  lightboxImg.src = '/api/runs/r1/attachments/a.png';
+  const reopenSrcSync = lightboxImg.src;
+  const resolved = await win.__AGY_MCP_APP__.resolveImageUrl('/api/runs/r1/attachments/a.png');
+
+  console.log(JSON.stringify({{
+    observedArgs,
+    apiFetchCalls,
+    firstSrc,
+    reopenSrcSync,
+    resolved,
+  }}));
+}})();
+"""
+    proc = _run_node(harness)
+    data = json.loads(proc.stdout)
+    assert data["observedArgs"]["hasTarget"] is True
+    assert data["observedArgs"]["opts"]["attributes"] is True
+    assert "src" in data["observedArgs"]["opts"]["attributeFilter"]
+    assert data["apiFetchCalls"] == ["/api/runs/r1/attachments/a.png"]
+    assert data["firstSrc"] == "blob:mock/1"
+    assert data["reopenSrcSync"] == "blob:mock/1"
+    assert data["resolved"] == "blob:mock/1"

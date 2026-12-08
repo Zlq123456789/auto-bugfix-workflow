@@ -20,7 +20,7 @@ ANTIGRAVITY_MODEL_OPTIONS: list[dict[str, str]] = [
     {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon Medium"},
     {"id": "gemini-4-argon-high", "label": "Gemini 4 Argon High"},
     {"id": "gemini-4-argon-medium", "label": "Gemini 4 Argon Medium"},
-    {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen High"},
+    {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen High（简单改动省 Token 推荐）"},
     {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen Medium"},
     {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 High"},
     {"id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 Medium"},

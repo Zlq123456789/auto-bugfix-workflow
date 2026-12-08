@@ -243,6 +243,11 @@ def ops_step_update(
     run_id: str = typer.Option(..., "--run-id", help="运行 ID"),
     stage: str = typer.Option(..., "--stage", help="阶段 key（内置或动态规划节点 key）"),
     stage_status: str = typer.Option("running", "--stage-status", help="pending|waiting|running|retrying|done|failed|skipped"),
+    done_stages: Optional[str] = typer.Option(
+        None,
+        "--done-stages",
+        help="可选：逗号分隔的前置已完成阶段 key（如 intake,rules），在更新当前阶段前批量标记为 done",
+    ),
     label: Optional[str] = typer.Option(None, "--label", help="可选节点标题（动态新增或更新节点名称）"),
     description: Optional[str] = typer.Option(None, "--description", help="可选节点简短描述"),
     message: str = typer.Option("", "--message", help="当前步骤状态说明"),
@@ -257,6 +262,23 @@ def ops_step_update(
 ) -> None:
     """更新任务流程图阶段状态与 Diff，供免 Key Antigravity Skill 实时同步到 Web 面板。"""
     settings = _resolve_cfg_for_ops(cli_mod.get_settings(), run_id=run_id, repo=repo)
+    done_keys: list[str] = []
+    if done_stages:
+        seen: set[str] = set()
+        for raw_key in done_stages.split(","):
+            key = raw_key.strip()
+            if not key or key == stage or key in seen:
+                continue
+            seen.add(key)
+            done_keys.append(key)
+            _report_progress(
+                settings,
+                run_id,
+                stage_key=key,
+                stage_status="done",
+                message=f"已完成前置阶段 {key}",
+            )
+
     changed_files: list[str] | None = None
     diff_text: str | None = None
     if worktree and worktree.exists():
@@ -289,4 +311,7 @@ def ops_step_update(
         model_label=model_label,
         output_log=output_log,
     )
-    typer.echo(json.dumps({"updated": True, "run_id": run_id, "stage": stage, "stage_status": stage_status}, ensure_ascii=False))
+    out: dict[str, object] = {"updated": True, "run_id": run_id, "stage": stage, "stage_status": stage_status}
+    if done_keys:
+        out["done_stages"] = done_keys
+    typer.echo(json.dumps(out, ensure_ascii=False))

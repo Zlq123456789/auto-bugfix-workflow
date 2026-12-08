@@ -22,7 +22,7 @@ def _resolve_model_label(model_id: str) -> str:
         return "跟随客户端默认"
     for opt in ANTIGRAVITY_MODEL_OPTIONS:
         if opt["id"] == model_id:
-            return opt["label"].replace("（推荐 / 默认）", "")
+            return re.sub(r"（[^）]*）$", "", opt["label"]).strip()
     return model_id
 
 
@@ -156,10 +156,10 @@ def _build_antigravity_prompt(
     return (
         f"请立即执行 AutoFlow 工作流任务（run_id={run_id}）{repo_line}{tpl_line}：\n"
         f"1. 首先用 read_file 读取 {skill_md} 了解工作流脚本规范，{step1_tail}\n"
-        f"2. 读取任务详情文件：{issue_md_path}（若目标项目存在 GEMINI.md 或 .cursor/rules/*.mdc，请优先阅读目标项目规范）。\n"
+        f"2. 读取任务详情文件：{issue_md_path}；规范按需加载：先读目标项目 GEMINI.md（若存在），再仅按本次改动涉及的组件/范围读取匹配的 .cursor/rules/*.mdc（避免全量读取无关规则）。\n"
         f"3. {img_hint}\n"
-        f"4. 执行过程中务必在每一步（{'、'.join(ops_cmds)}）传入 `--run-id {run_id}`，"
-        f"让 AutoFlow 流程图实时更新当前进度与 Diff。\n"
+        f"4. 执行过程中在关键节点（{'、'.join(ops_cmds)}）传入 `--run-id {run_id}` 同步 AutoFlow 流程图与 Diff；"
+        f"相邻轻节点可用 `--done-stages` 或单条 shell 命令合并上报；明确的小改动直接聚焦业务代码最小修复，避免深挖第三方 node_modules 源码。\n"
         f"{branch_rule_line}"
         f"7. 任务标题：{bug.issue_key + ' - ' if bug.issue_key else ''}{bug.title}"
     )

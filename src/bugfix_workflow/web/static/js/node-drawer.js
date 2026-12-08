@@ -731,8 +731,8 @@ function renderNodeDrawer() {
     ? `<div class="drawer-img-grid">${(r.attachments || []).map(name => {
         const url = `/api/runs/${encodeURIComponent(r.run_id)}/attachments/${encodeURIComponent(name)}`;
         return `
-          <div class="drawer-img-card" onclick="openImageLightbox('${url}')">
-            <img src="${url}" alt="${escapeHtml(name)}" />
+          <div class="drawer-img-card" data-lightbox-url="${escapeHtml(url)}" onclick="openImageLightboxFromCard(this)">
+            <img src="${escapeHtml(url)}" alt="${escapeHtml(name)}" />
             <div class="mono" title="点击放大">${escapeHtml(name)}</div>
           </div>
         `;

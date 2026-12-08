@@ -108,3 +108,28 @@ def test_pipeline_flow_has_fixed_height_and_fit_both_axes() -> None:
 
     assert "function computePipelineFitScale(flowEl, baseW, baseH = 0)" in js_text
     assert "computePipelineFitScale(flowEl, baseW, baseH)" in js_text
+
+
+def test_attachment_cards_and_lightbox_support_mcp_image_preview() -> None:
+    modals_html = (STATIC_DIR / "components/modals.html").read_text(encoding="utf-8")
+    feedback_js = (STATIC_DIR / "js/ui-feedback.js").read_text(encoding="utf-8")
+    drawer_js = (STATIC_DIR / "js/node-drawer.js").read_text(encoding="utf-8")
+    workbench_js = (STATIC_DIR / "js/workbench.js").read_text(encoding="utf-8")
+
+    assert 'id="lightboxImg"' in modals_html
+    assert 'id="lightboxImg" src=""' not in modals_html
+
+    assert "function openImageLightboxFromCard(cardEl)" in feedback_js
+    assert "window.__HA_BUGFIX_MCP_BRIDGE__" in feedback_js
+    assert "resolveImageUrl" in feedback_js
+    assert "img.removeAttribute('src')" in feedback_js
+
+    assert 'data-lightbox-url="${escapeHtml(url)}"' in drawer_js
+    assert 'onclick="openImageLightboxFromCard(this)"' in drawer_js
+    assert "openImageLightbox('${url}')" not in drawer_js
+
+    issue_tab_body = workbench_js.split("function renderIssueTab", 1)[1]
+    assert 'data-lightbox-url="${escapeHtml(url)}"' in issue_tab_body
+    assert 'onclick="openImageLightboxFromCard(this)"' in issue_tab_body
+    assert '<a class="att-card"' not in issue_tab_body
+    assert 'attachments/${encodeURIComponent(name)}" target="_blank"' not in issue_tab_body

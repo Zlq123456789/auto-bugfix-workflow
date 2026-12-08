@@ -547,12 +547,15 @@ function renderLogs(r) {
 
 function renderIssueTab(r) {
   const box = document.getElementById('issueBody');
-  const atts = (r.attachments || []).map(name => `
-    <a class="att-card" href="/api/runs/${encodeURIComponent(r.run_id)}/attachments/${encodeURIComponent(name)}" target="_blank" style="text-decoration:none;">
-      <img src="/api/runs/${encodeURIComponent(r.run_id)}/attachments/${encodeURIComponent(name)}" alt="${escapeHtml(name)}" />
-      <div class="mono">${escapeHtml(name)}</div>
-    </a>
-  `).join('');
+  const atts = (r.attachments || []).map(name => {
+    const url = `/api/runs/${encodeURIComponent(r.run_id)}/attachments/${encodeURIComponent(name)}`;
+    return `
+      <div class="att-card" role="button" tabindex="0" data-lightbox-url="${escapeHtml(url)}" onclick="openImageLightboxFromCard(this)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openImageLightboxFromCard(this);}" title="点击放大">
+        <img src="${escapeHtml(url)}" alt="${escapeHtml(name)}" />
+        <div class="mono">${escapeHtml(name)}</div>
+      </div>
+    `;
+  }).join('');
 
   const comments = (r.bug.comments || []).length
     ? `<h4>评论记录</h4><ul>${r.bug.comments.map(c => `<li>${escapeHtml(c)}</li>`).join('')}</ul>`

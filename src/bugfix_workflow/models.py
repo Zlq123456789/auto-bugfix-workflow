@@ -32,7 +32,7 @@ DEFAULT_STAGE_META: dict[str, dict[str, str]] = {
     },
     "rules": {
         "description": "读取 GEMINI.md 与 .cursor/rules 规范",
-        "instruction": "先读取目标仓库 GEMINI.md 及匹配的 .cursor/rules/*.mdc 规范，再分析问题边界。",
+        "instruction": "先读取目标仓库 GEMINI.md，再仅按本次任务涉及的组件/范围按需读取匹配的 .cursor/rules/*.mdc（不要全量读取无关规则）。",
     },
     "sandbox": {
         "description": "创建隔离 worktree，复用目标分支",
@@ -40,7 +40,7 @@ DEFAULT_STAGE_META: dict[str, dict[str, str]] = {
     },
     "locate": {
         "description": "检索代码与路由，定位根因与方案",
-        "instruction": "在 worktree 内检索相关组件/接口/NOTES.md，基于实读代码输出根因分析与最小改动计划。",
+        "instruction": "在 worktree 内精准检索相关组件/接口/NOTES.md，聚焦业务代码输出根因分析与最小改动计划（简单改动避免深挖 node_modules 源码）。",
     },
     "patch": {
         "description": "按方案修改目标文件",
@@ -109,7 +109,7 @@ def feature_pipeline_stages() -> list[StageProgress]:
             "rules",
             "规范加载",
             "按项目 GEMINI.md / .cursor/rules/*.mdc 加载编码与组件规范",
-            "先读取目标仓库 GEMINI.md 及匹配的 .cursor/rules/*.mdc（非规范项目则读取 README/工程配置）。",
+            "先读取目标仓库 GEMINI.md，再仅按涉及模块按需读取匹配的 .cursor/rules/*.mdc（非规范项目则读取 README/工程配置）。",
         ),
         (
             "sandbox",

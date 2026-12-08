@@ -358,3 +358,61 @@ def test_ops_plan_set_and_dynamic_step_update(tmp_path: Path, monkeypatch) -> No
     assert loaded.stages[2].label == "补充校验"
     assert loaded.status == "completed"
 
+
+def test_ops_step_update_done_stages_batch(tmp_path: Path, monkeypatch) -> None:
+    from bugfix_workflow.models import RunOptions, RunRecord, default_pipeline_stages
+    from bugfix_workflow.runner import WorkflowRunner
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    settings = Settings(
+        gemini_api_key="",
+        runs_dir=tmp_path / "runs",
+        worktree_root=tmp_path / "wt",
+        target_repo_path=repo,
+    )
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: settings)
+
+    runner_store = WorkflowRunner(settings)
+    rec = RunRecord(
+        run_id="batch1234",
+        template_id="builtin_bugfix",
+        template_name="Bug 修复流程",
+        status="running",
+        current_node="intake",
+        bug=BugInput(source="manual", title="批量更新测试", description="验证 --done-stages"),
+        options=RunOptions(dry_run=True),
+        stages=default_pipeline_stages(),
+    )
+    runner_store.save_record(rec)
+
+    cli_runner = CliRunner()
+    res = cli_runner.invoke(
+        cli_mod.app,
+        [
+            "ops",
+            "step-update",
+            "--run-id",
+            "batch1234",
+            "--done-stages",
+            "intake,rules,locate",
+            "--stage",
+            "locate",
+            "--stage-status",
+            "running",
+            "--message",
+            "开始定位根因",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.stdout)
+    assert out["done_stages"] == ["intake", "rules"]
+
+    loaded = runner_store.get_run("batch1234")
+    assert loaded is not None
+    status_by_key = {s.key: s.status for s in loaded.stages}
+    assert status_by_key["intake"] == "done"
+    assert status_by_key["rules"] == "done"
+    assert status_by_key["locate"] == "running"
+
+

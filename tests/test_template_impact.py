@@ -232,6 +232,13 @@ def test_build_antigravity_prompt_omits_worktree_when_sandbox_removed(tmp_path: 
     )
     assert "step-update、worktree-create、verify、deliver" in prompt_with_wt
     assert "worktree-create 时传 --branch dev" in prompt_with_wt
+    assert "规范按需加载" in prompt_with_wt
+    assert "--done-stages" in prompt_with_wt
+
+    from bugfix_workflow.web.prompt_builder import _resolve_model_label
+
+    assert _resolve_model_label("gemini-4-neon-high") == "Gemini 4 Neon High"
+    assert _resolve_model_label("gemini-4-hydrogen-high") == "Gemini 4 Hydrogen High"
 
 
 def test_ops_verify_without_worktree_flag_uses_target_repo(tmp_path: Path, monkeypatch) -> None:

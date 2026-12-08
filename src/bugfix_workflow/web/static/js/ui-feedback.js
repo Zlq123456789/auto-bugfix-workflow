@@ -10,14 +10,57 @@ function closeNodeDrawer() {
   document.getElementById('nodeDrawer').classList.remove('open');
 }
 
-function openImageLightbox(url) {
-  document.getElementById('lightboxImg').src = url;
-  document.getElementById('imgLightbox').classList.add('open');
+let lightboxLoadSeq = 0;
+
+function openImageLightbox(url, preferredSrc = '') {
+  if (!url && !preferredSrc) return;
+  const img = document.getElementById('lightboxImg');
+  const box = document.getElementById('imgLightbox');
+  if (!img || !box) return;
+
+  const seq = ++lightboxLoadSeq;
+  box.classList.add('open');
+
+  if (typeof preferredSrc === 'string' && (preferredSrc.startsWith('blob:') || preferredSrc.startsWith('data:'))) {
+    img.src = preferredSrc;
+    return;
+  }
+
+  if (typeof url === 'string' && url.startsWith('/api/') && window.__HA_BUGFIX_MCP_BRIDGE__) {
+    img.removeAttribute('src');
+    const resolver =
+      window.__AGY_MCP_APP__ && typeof window.__AGY_MCP_APP__.resolveImageUrl === 'function'
+        ? window.__AGY_MCP_APP__.resolveImageUrl(url)
+        : fetch(url)
+            .then(r => (r.ok ? r.blob() : null))
+            .then(b => (b ? URL.createObjectURL(b) : ''));
+    Promise.resolve(resolver)
+      .then(resolved => {
+        if (seq === lightboxLoadSeq && box.classList.contains('open') && resolved) {
+          img.src = resolved;
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
+  img.src = url || preferredSrc;
+}
+
+function openImageLightboxFromCard(cardEl) {
+  const apiUrl = (cardEl && cardEl.dataset && cardEl.dataset.lightboxUrl) || '';
+  const thumbImg = cardEl && cardEl.querySelector ? cardEl.querySelector('img') : null;
+  const thumbSrc = thumbImg ? (thumbImg.getAttribute('src') || '') : '';
+  const readySrc = (thumbSrc.startsWith('blob:') || thumbSrc.startsWith('data:')) ? thumbSrc : '';
+  openImageLightbox(apiUrl || thumbSrc, readySrc);
 }
 
 function closeImageLightbox() {
-  document.getElementById('imgLightbox').classList.remove('open');
-  document.getElementById('lightboxImg').src = '';
+  lightboxLoadSeq += 1;
+  const box = document.getElementById('imgLightbox');
+  if (box) box.classList.remove('open');
+  const img = document.getElementById('lightboxImg');
+  if (img) img.removeAttribute('src');
 }
 
 

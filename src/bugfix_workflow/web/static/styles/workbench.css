@@ -163,7 +163,9 @@
   overflow: hidden;
   width: 240px;
   background: var(--surface-muted);
+  cursor: pointer;
 }
+.att-card:hover { border-color: var(--blue); }
 .att-card img { width: 100%; height: 150px; object-fit: contain; background: #fff; display: block; }
 .att-card div { padding: 6px 8px; font-size: 11px; color: var(--ink-muted); }
 pre.report-pre {
