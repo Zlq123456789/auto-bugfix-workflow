@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -72,6 +73,7 @@ class StageProgress(BaseModel):
     description: str = ""
     instruction: str = ""
     action_type: Literal["ai_task", "git_push", "git_merge", "shell_cmd"] = "ai_task"
+    trigger_mode: Literal["auto", "manual"] = "auto"
     params: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
     is_custom: bool = False
@@ -195,6 +197,96 @@ def blank_pipeline_stages() -> list[StageProgress]:
     ]
 
 
+AUTO_TEMPLATE_ID = "builtin_auto"
+
+
+def auto_pipeline_stages() -> list[StageProgress]:
+    """Build an empty pipeline placeholder; AI plans stages dynamically from the conversation."""
+    return []
+
+
+_VALID_STAGE_STATUSES = {"pending", "waiting", "running", "retrying", "done", "failed", "skipped"}
+_VALID_ACTION_TYPES = {"ai_task", "git_push", "git_merge", "shell_cmd"}
+_VALID_TRIGGER_MODES = {"auto", "manual"}
+
+
+def normalize_dynamic_stages(raw_stages: list[StageProgress | dict[str, Any]]) -> list[StageProgress]:
+    """Normalize AI-generated or API-supplied stage specs into unique StageProgress objects."""
+    normalized: list[StageProgress] = []
+    used_keys: set[str] = set()
+    for idx, item in enumerate(raw_stages, start=1):
+        if isinstance(item, StageProgress):
+            data = item.model_dump()
+        elif isinstance(item, dict):
+            data = dict(item)
+        else:
+            raise ValueError(f"第 {idx} 个节点格式无效，必须为对象")
+
+        label = str(data.get("label") or data.get("title") or data.get("name") or "").strip()
+        raw_key = str(data.get("key") or data.get("id") or f"step_{idx}").strip()
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_key).strip("_") or f"step_{idx}"
+        key = slug
+        suffix = 2
+        while key in used_keys:
+            key = f"{slug}_{suffix}"
+            suffix += 1
+        used_keys.add(key)
+
+        if not label:
+            label = key
+
+        enabled = bool(data.get("enabled", True))
+        raw_status = str(data.get("status") or "").strip()
+        if raw_status not in _VALID_STAGE_STATUSES:
+            raw_status = "pending" if enabled else "skipped"
+        elif not enabled and raw_status == "pending":
+            raw_status = "skipped"
+
+        raw_action = str(data.get("action_type") or data.get("node_type") or "ai_task").strip()
+        action_type = raw_action if raw_action in _VALID_ACTION_TYPES else "ai_task"
+        raw_trigger = str(data.get("trigger_mode") or ("manual" if data.get("manual_trigger") else "auto")).strip()
+        trigger_mode = raw_trigger if raw_trigger in _VALID_TRIGGER_MODES else "auto"
+
+        description = str(data.get("description") or data.get("summary") or "").strip()
+        instruction = str(data.get("instruction") or data.get("prompt") or "").strip()
+        if not description and instruction:
+            description = instruction.splitlines()[0][:44]
+
+        params = data.get("params") if isinstance(data.get("params"), dict) else {}
+        now = utc_now_iso()
+        started_at = str(data.get("started_at") or "")
+        finished_at = str(data.get("finished_at") or "")
+        if raw_status in ("running", "retrying") and not started_at:
+            started_at = now
+        elif raw_status in ("done", "failed", "skipped"):
+            if not started_at:
+                started_at = now
+            if not finished_at:
+                finished_at = now
+
+        normalized.append(
+            StageProgress(
+                key=key,
+                label=label,
+                status=raw_status,  # type: ignore[arg-type]
+                detail=str(data.get("detail") or ""),
+                started_at=started_at,
+                finished_at=finished_at,
+                description=description,
+                instruction=instruction,
+                action_type=action_type,  # type: ignore[arg-type]
+                trigger_mode=trigger_mode,  # type: ignore[arg-type]
+                params=dict(params),
+                enabled=enabled,
+                is_custom=True,
+                output_log=str(data.get("output_log") or ""),
+            )
+        )
+    if not normalized:
+        raise ValueError("流程节点列表不能为空，至少需要 1 个节点")
+    return normalized
+
+
 BUILTIN_TEMPLATE_SPECS: list[dict[str, Any]] = [
     {
         "id": "builtin_bugfix",
@@ -213,6 +305,12 @@ BUILTIN_TEMPLATE_SPECS: list[dict[str, Any]] = [
         "name": "极简通用任务",
         "description": "任务输入、调研分析、修改并校验",
         "factory": minimal_pipeline_stages,
+    },
+    {
+        "id": AUTO_TEMPLATE_ID,
+        "name": "空模板（按对话自动生成）",
+        "description": "不预设固定节点，发起对话后由 AI 按任务自动规划生成流程",
+        "factory": auto_pipeline_stages,
     },
 ]
 

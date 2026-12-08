@@ -1,0 +1,75 @@
+<div class="card">
+  <div class="card-header">
+    <span>新建任务</span>
+  </div>
+  <div class="card-body">
+    <div class="step-heading"><span><span class="step-badge">1</span>任务来源</span></div>
+    <div class="seg-tabs">
+      <button class="seg-btn active" id="segTabJira" onclick="switchInputTab('jira', this)">Jira 单据</button>
+      <button class="seg-btn" id="segTabManual" onclick="switchInputTab('manual', this)">手动创建</button>
+    </div>
+
+    <div id="tabJira">
+      <div class="jira-fetch-row">
+        <input type="text" id="directIssueKey" placeholder="输入 Jira 单号" />
+        <button class="btn btn-primary" id="btnDirectJira" onclick="startJiraRun(document.getElementById('directIssueKey').value)">拉取任务</button>
+      </div>
+      <div class="jira-filter-bar">
+        <span style="font-size:12px; color:var(--ink-muted);" id="jiraFilterLabel">读取配置中...</span>
+        <button class="btn btn-sm" onclick="loadJiraIssues()">刷新列表</button>
+      </div>
+      <div class="jira-list" id="jiraIssuesList">
+        <div style="color:var(--ink-muted); font-size:12px; padding:4px 0;">暂无已加载单据</div>
+      </div>
+    </div>
+
+    <div id="tabManual" style="display:none;">
+      <label>任务标题 *</label>
+      <input type="text" id="manualTitle" placeholder="输入任务标题" style="margin-bottom:8px;" />
+      <label>问题描述 / 需求说明</label>
+      <textarea id="manualDesc" placeholder="描述现象、复现步骤或需求细节..."></textarea>
+      <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
+        点击上传、拖拽图片，或 Cmd+V 粘贴截图
+        <input type="file" id="fileInput" accept="image/*" multiple style="display:none;" />
+      </div>
+      <div class="thumbs" id="thumbs"></div>
+    </div>
+
+    <div class="check-group" style="margin-top:12px;">
+      <div class="step-heading" style="margin-bottom:4px;"><span><span class="step-badge">2</span>流程与分支</span></div>
+      <div style="margin-bottom:4px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; gap:6px;">
+          <label style="margin-bottom:0;">流程模板</label>
+          <div style="display:flex; align-items:center; gap:4px;">
+            <button type="button" class="btn-icon" style="font-size:12px;" title="编排当前模板" onclick="openTemplateWorkspace(document.getElementById('optTemplateId')?.value)">编排</button>
+            <button type="button" class="btn-icon" style="font-size:12px; color:var(--blue);" title="新建流程模板" onclick="openCreateTemplateModal()">+ 新建</button>
+          </div>
+        </div>
+        <select id="optTemplateId" onchange="onTaskTemplateSelectChange(this.value)"></select>
+      </div>
+      <div style="margin-top:2px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+          <label style="margin-bottom:0;">目标分支</label>
+          <button type="button" class="btn-icon" style="font-size:12px;" title="刷新分支列表" onclick="loadBranches()">↻ 刷新</button>
+        </div>
+        <select id="optCommitBranch"></select>
+      </div>
+      <div id="webModelPickerWrap" style="margin-bottom:4px; display:none;">
+        <label>执行模型</label>
+        <select id="optModel"></select>
+      </div>
+      <label class="check-item" style="margin-top:4px;" title="默认仅在存在多种方案或高风险时自动暂停；勾选后每次都会在定位根因后暂停等你确认"><input type="checkbox" id="optConfirmPlan" /> 修改前先让我确认方向</label>
+      <div style="display:none;">
+        <div id="clientModelNote" class="exec-target-bar"></div>
+        <label class="check-item"><input type="checkbox" id="optAutoClaim" checked onchange="syncActionLabels()" /> <span id="lblAutoClaim">创建后自动开始执行</span></label>
+        <label class="check-item"><input type="checkbox" id="optSubmitMr" /> 校验通过后提交 GitLab MR</label>
+        <label class="check-item"><input type="checkbox" id="optTypecheck" /> 运行全量类型检查 (vue-tsc)</label>
+        <label class="check-item"><input type="checkbox" id="optJiraComment" /> 创建 MR 后回写 Jira</label>
+      </div>
+    </div>
+
+    <div id="manualSubmitBar" style="display:none; margin-top:10px;">
+      <button class="btn btn-primary" id="btnManualSubmit" style="width:100%;" onclick="startManualRun()">创建任务</button>
+    </div>
+  </div>
+</div>

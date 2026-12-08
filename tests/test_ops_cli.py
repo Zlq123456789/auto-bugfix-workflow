@@ -286,3 +286,75 @@ def test_ops_jira_fetch_decodes_attachments(tmp_path: Path, monkeypatch) -> None
     assert len(data["attachments"]) == 1
     att_path = Path(data["attachments"][0])
     assert att_path.read_bytes() == png_bytes
+
+
+def test_ops_plan_set_and_dynamic_step_update(tmp_path: Path, monkeypatch) -> None:
+    from bugfix_workflow.models import AUTO_TEMPLATE_ID, RunOptions, RunRecord
+    from bugfix_workflow.runner import WorkflowRunner
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    settings = Settings(
+        gemini_api_key="",
+        runs_dir=tmp_path / "runs",
+        worktree_root=tmp_path / "wt",
+        target_repo_path=repo,
+    )
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: settings)
+
+    runner_store = WorkflowRunner(settings)
+    rec = RunRecord(
+        run_id="auto1234",
+        template_id=AUTO_TEMPLATE_ID,
+        template_name="空模板（按对话自动生成）",
+        status="ready",
+        current_node="",
+        bug=BugInput(source="manual", title="CLI 动态规划测试", description="验证 plan-set"),
+        options=RunOptions(dry_run=True),
+        stages=[],
+    )
+    runner_store.save_record(rec)
+
+    cli_runner = CliRunner()
+    stages_payload = json.dumps(
+        [
+            {"key": "analyze", "label": "分析任务", "description": "梳理上下文"},
+            {"key": "execute", "label": "执行修改", "description": "完成改动"},
+        ],
+        ensure_ascii=False,
+    )
+    plan_res = cli_runner.invoke(
+        cli_mod.app,
+        ["ops", "plan-set", "--run-id", "auto1234", "--stages-json", stages_payload],
+    )
+    assert plan_res.exit_code == 0, plan_res.output
+    plan_out = json.loads(plan_res.stdout)
+    assert plan_out["updated"] is True
+    assert plan_out["stage_count"] == 2
+
+    step_res = cli_runner.invoke(
+        cli_mod.app,
+        [
+            "ops",
+            "step-update",
+            "--run-id",
+            "auto1234",
+            "--stage",
+            "verify_extra",
+            "--label",
+            "补充校验",
+            "--stage-status",
+            "done",
+            "--message",
+            "校验完成",
+            "--run-status",
+            "completed",
+        ],
+    )
+    assert step_res.exit_code == 0, step_res.output
+    loaded = runner_store.get_run("auto1234")
+    assert loaded is not None
+    assert [s.key for s in loaded.stages] == ["analyze", "execute", "verify_extra"]
+    assert loaded.stages[2].label == "补充校验"
+    assert loaded.status == "completed"
+

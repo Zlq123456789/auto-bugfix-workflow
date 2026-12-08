@@ -1,0 +1,63 @@
+<section class="settings-drawer" id="settingsDrawer" style="display:none;">
+  <div class="settings-grid">
+    <div>
+      <label>Jira 认证方式</label>
+      <select id="setJiraAuthType" onchange="syncJiraAuthFields()">
+        <option value="basic">账号密码 (Basic Auth)</option>
+        <option value="pat">Personal Access Token (PAT)</option>
+      </select>
+    </div>
+    <div>
+      <label>Jira 服务地址</label>
+      <input type="text" id="setJiraUrl" placeholder="http://jira.imeshcloud.com" />
+    </div>
+    <div id="jiraUserWrap">
+      <label>Jira 用户名</label>
+      <input type="text" id="setJiraUsername" placeholder="输入 Jira 登录账号" />
+    </div>
+    <div id="jiraPassWrap">
+      <label>Jira 密码 <span id="jiraPassHint"></span></label>
+      <input type="password" id="setJiraPassword" placeholder="留空保留已保存密码" />
+    </div>
+    <div id="jiraTokenWrap" style="display:none;">
+      <label>Jira PAT Token <span id="jiraTokenHint"></span></label>
+      <input type="password" id="setJiraToken" placeholder="留空保留已保存 Token" />
+    </div>
+    <div>
+      <label>Jira 项目 / 筛选器 ID</label>
+      <div style="display:grid; grid-template-columns:1fr 90px; gap:6px;">
+        <input type="text" id="setJiraProject" placeholder="留空表示不绑定 Jira" />
+        <input type="number" id="setJiraFilter" placeholder="筛选器 ID" />
+      </div>
+    </div>
+    <div>
+      <label>GitLab MR 创建方式</label>
+      <select id="setGitlabMode" onchange="syncGitlabFields()">
+        <option value="auto">自动（无 Token 时复用本机 Git/VS Code）</option>
+        <option value="push_options">Push Options（复用本机 Git/VS Code）</option>
+        <option value="api">GitLab REST API（需 Private Token）</option>
+      </select>
+    </div>
+    <div id="gitlabTokenWrap">
+      <label>GitLab Private Token（可选）<span id="gitlabTokenHint"></span></label>
+      <input type="password" id="setGitlabToken" placeholder="留空即复用本机 Git/VS Code 凭据" />
+    </div>
+    <div id="setAgModelWrap">
+      <label>默认执行模型 (Antigravity)</label>
+      <select id="setAgModel"></select>
+    </div>
+    <div>
+      <label>目标 Antigravity 项目 ID</label>
+      <input type="text" id="setTargetProjectId" placeholder="自动识别当前项目 ID" />
+    </div>
+    <div>
+      <label>默认目标提交分支</label>
+      <select id="setCommitBranch"></select>
+    </div>
+  </div>
+  <div class="settings-actions">
+    <button class="btn" onclick="saveSettings(false)">保存配置</button>
+    <button class="btn btn-primary" onclick="saveSettings(true)">保存并测试 Jira 连接</button>
+    <span id="settingsFeedback" style="font-size:12px;"></span>
+  </div>
+</section>

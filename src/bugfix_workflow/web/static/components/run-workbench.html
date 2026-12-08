@@ -1,0 +1,71 @@
+<div id="emptyWorkbench" class="empty-state">
+  <div style="font-size:14px; font-weight:500; color:var(--ink); margin-bottom:6px;">暂无选中任务</div>
+  <div style="margin-bottom:14px;">在左侧选择任务查看详情，或新建一个任务开始执行</div>
+  <div style="display:flex; justify-content:center; gap:8px; flex-wrap:wrap;">
+    <button type="button" class="btn btn-primary btn-sm" onclick="openCreateTemplateModal()">+ 新建模板</button>
+    <button type="button" class="btn btn-sm" onclick="openTemplateWorkspace()">管理模板</button>
+  </div>
+</div>
+
+<div id="activeWorkbench" style="display:none;">
+  <div class="workbench-head">
+    <div style="min-width:0; flex:1 1 240px;">
+      <h2 class="workbench-title" id="wbTitle">-</h2>
+      <div class="workbench-meta" id="wbMeta"></div>
+    </div>
+    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;" id="wbRightActions"></div>
+  </div>
+
+  <div id="guidanceBanner"></div>
+
+  <div class="pipeline-wrap">
+    <div class="pipeline-label-row">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <strong>执行流程图</strong>
+        <span style="font-size:11px;">点击节点编辑或单步执行</span>
+        <button type="button" class="btn btn-sm" onclick="openAddNodeDrawer()">+ 新增节点</button>
+        <button type="button" class="btn btn-sm" onclick="openCreateTemplateModal('__run__')">另存为模板</button>
+        <button type="button" class="btn btn-sm" onclick="openTemplateWorkspace(currentRun?.template_id || defaultTemplateId)">管理模板</button>
+        <span id="tplFeedback" style="font-size:11px; color:var(--green);"></span>
+      </div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <span class="pipeline-legend">
+          <span class="legend-item"><span class="legend-swatch" style="background:#dafbe1;border-color:#4ac26b;"></span>已完成</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#ddf4ff;border-color:#0969da;"></span>处理中</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#fff8c5;border-color:#d4a72c;"></span>待触发/重试</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#ffffff;border-color:#d0d7de;"></span>未开始</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#ffebe9;border-color:#cf222e;"></span>失败/介入</span>
+        </span>
+        <span id="wbProgressCount"></span>
+        <div class="zoom-ctrl" role="group" aria-label="流程图缩放">
+          <button type="button" class="zoom-btn" title="缩小" onclick="zoomPipeline('run', -0.15)">−</button>
+          <button type="button" class="zoom-btn zoom-val" id="runZoomVal" title="重置为 100%" onclick="resetPipelineZoom('run', '100')">100%</button>
+          <button type="button" class="zoom-btn" title="放大" onclick="zoomPipeline('run', 0.15)">+</button>
+          <button type="button" class="zoom-btn" title="适应画布大小" onclick="resetPipelineZoom('run', 'fit')">适应</button>
+        </div>
+      </div>
+    </div>
+    <div class="pipeline-flow" id="pipelineFlow"></div>
+    <div class="stage-detail-bar" id="stageDetailBar"></div>
+  </div>
+
+  <div class="detail-tabs">
+    <button class="dtab active" onclick="switchDetailTab('logs', this)">执行日志</button>
+    <button class="dtab" onclick="switchDetailTab('diff', this)">代码改动 (Diff)</button>
+    <button class="dtab" onclick="switchDetailTab('issue', this)">单据与截图</button>
+    <button class="dtab" onclick="switchDetailTab('report', this)">完整报告</button>
+  </div>
+
+  <div class="detail-panel" id="panelLogs">
+    <div class="log-list" id="logList"></div>
+  </div>
+  <div class="detail-panel" id="panelDiff" style="display:none;">
+    <div class="diff-box mono" id="diffViewer"></div>
+  </div>
+  <div class="detail-panel" id="panelIssue" style="display:none;">
+    <div id="issueBody"></div>
+  </div>
+  <div class="detail-panel" id="panelReport" style="display:none;">
+    <div class="report-md" id="reportViewer"></div>
+  </div>
+</div>

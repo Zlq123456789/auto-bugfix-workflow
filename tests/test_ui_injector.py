@@ -256,7 +256,7 @@ console.log(JSON.stringify({{
     data = json.loads(proc.stdout)
     assert data["mountRes"] == "mounted"
     assert data["secondRes"] == "already"
-    assert data["version"] == "6"
+    assert data["version"] == "8"
     assert data["staleStillPresent"] is False
     assert data["sidebarClicked"] is False
     assert data["replace"] is True
@@ -479,7 +479,7 @@ console.log(JSON.stringify({{ replies, submitted, inputFired: Boolean(ce.inputFi
         {
             "type": "ha-bugfix:draft-bridge-pong",
             "requestId": "p1",
-            "version": "6",
+            "version": "8",
             "hasComposer": True,
         },
         {
@@ -641,3 +641,485 @@ def test_api_runs_summary_mode(tmp_path):
     assert item["bug"]["title"] == "摘要模式测试"
     assert "events" not in item
     assert "antigravity_prompt" not in item
+
+
+def test_inject_js_iframe_loading_overlay_and_ready_dismissal():
+    harness = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const src = fs.readFileSync({json.dumps(str(INJECT_JS))}, 'utf8');
+
+function makeEl(tag) {{
+  const el = {{
+    tagName: tag.toUpperCase(),
+    id: '',
+    className: '',
+    innerHTML: '',
+    textContent: '',
+    style: {{}},
+    attrs: {{}},
+    children: [],
+    parentNode: null,
+    parentElement: null,
+    listeners: {{}},
+    classList: {{
+      _items: new Set(),
+      add(c) {{ this._items.add(c); }},
+      contains(c) {{ return this._items.has(c); }},
+    }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
+    addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+    appendChild(child) {{
+      child.parentNode = this;
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }},
+    removeChild(child) {{
+      this.children = this.children.filter(c => c !== child);
+      child.parentNode = null;
+      child.parentElement = null;
+    }},
+    querySelector() {{ return null; }},
+    closest() {{ return null; }},
+  }};
+  return el;
+}}
+
+const head = makeEl('head');
+const body = makeEl('body');
+body.contains = (node) => {{
+  const scan = (el) => {{
+    if (el === node) return true;
+    return (el.children || []).some(scan);
+  }};
+  return scan(body);
+}};
+
+const paneWrap = makeEl('div');
+const iframe = makeEl('iframe');
+iframe.setAttribute('title', 'AutoFlow');
+const pingSent = [];
+iframe.contentWindow = {{
+  postMessage(msg) {{ pingSent.push(msg); }},
+}};
+paneWrap.appendChild(iframe);
+body.appendChild(paneWrap);
+
+const winListeners = {{}};
+const scheduled = [];
+const win = {{
+  location: {{ pathname: '/c/conv-1', search: '', href: 'https://127.0.0.1:62672/c/conv-1', origin: 'https://127.0.0.1:62672' }},
+  getComputedStyle(el) {{
+    return el === paneWrap ? {{ position: 'static', display: 'block' }} : {{ display: 'block' }};
+  }},
+  addEventListener(type, fn) {{ (winListeners[type] ||= []).push(fn); }},
+  removeEventListener(type, fn) {{
+    winListeners[type] = (winListeners[type] || []).filter(f => f !== fn);
+  }},
+}};
+
+const doc = {{
+  head,
+  body,
+  documentElement: makeEl('html'),
+  createElement: makeEl,
+  getElementById(id) {{
+    const scan = (el) => {{
+      if (el.id === id) return el;
+      for (const c of el.children || []) {{
+        const hit = scan(c);
+        if (hit) return hit;
+      }}
+      return null;
+    }};
+    return scan(head) || scan(body);
+  }},
+  querySelectorAll(sel) {{
+    if (sel === 'iframe') return [iframe];
+    return [];
+  }},
+  querySelector() {{ return null; }},
+}};
+
+const ctx = vm.createContext({{
+  window: win,
+  document: doc,
+  URLSearchParams,
+  history: {{ pushState() {{}} }},
+  PopStateEvent: function() {{}},
+  setTimeout(fn, ms) {{
+    const id = scheduled.length + 1;
+    scheduled.push({{ id, fn, ms, cleared: false }});
+    return id;
+  }},
+  clearTimeout(id) {{
+    const item = scheduled.find(s => s.id === id);
+    if (item) item.cleared = true;
+  }},
+}});
+
+vm.runInContext(src, ctx);
+
+const overlay = paneWrap.children.find(c => c.className === 'ha-bugfix-loading-overlay');
+const mountedBeforeReady = Boolean(overlay);
+const parentPosSet = paneWrap.style.position;
+const styleNode = doc.getElementById('ha-bugfix-frame-bg');
+const hasLoaderCss = Boolean(styleNode && styleNode.textContent.includes('ha-bugfix-loading-overlay'));
+
+const handler = winListeners.message[0];
+// Untrusted origin must not dismiss the overlay
+handler({{
+  origin: 'https://evil.example',
+  source: iframe.contentWindow,
+  data: {{ type: 'ha-bugfix:app-ready' }},
+}});
+const hiddenAfterEvil = overlay.classList.contains('is-hidden');
+
+// Trusted origin dismisses the overlay and removes it on transition completion
+handler({{
+  origin: 'https://abc.scf.usercontent.goog',
+  source: iframe.contentWindow,
+  data: {{ type: 'ha-bugfix:app-ready' }},
+}});
+const hiddenAfterReady = overlay.classList.contains('is-hidden');
+const removeTimer = scheduled.find(s => !s.cleared && s.ms === 280);
+if (removeTimer) removeTimer.fn();
+const overlayRemoved = !paneWrap.children.includes(overlay);
+
+console.log(JSON.stringify({{
+  mountedBeforeReady,
+  parentPosSet,
+  hasLoaderCss,
+  pingSent,
+  hiddenAfterEvil,
+  hiddenAfterReady,
+  overlayRemoved,
+  iframeReadyAttr: iframe.getAttribute('data-ha-bugfix-ready'),
+}}));
+"""
+    proc = _run_node(harness)
+    data = json.loads(proc.stdout)
+    assert data["mountedBeforeReady"] is True
+    assert data["parentPosSet"] == "relative"
+    assert data["hasLoaderCss"] is True
+    assert data["pingSent"] == [{"type": "ha-bugfix:ping-ready"}]
+    assert data["hiddenAfterEvil"] is False
+    assert data["hiddenAfterReady"] is True
+    assert data["overlayRemoved"] is True
+    assert data["iframeReadyAttr"] == "1"
+
+
+def test_index_html_has_boot_splash_and_ready_signal():
+    from bugfix_workflow.mcp_server import bugfix_app_html
+
+    html = bugfix_app_html()
+    assert 'id="appBootSplash"' in html
+    assert 'id="bootSplashStatus"' in html
+    assert "dismissBootSplash" in html
+    assert "ha-bugfix:app-ready" in html
+    assert "ha-bugfix:ping-ready" in html
+
+
+def test_inject_js_pending_run_handoff_across_iframe_remount():
+    harness = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const src = fs.readFileSync({json.dumps(str(INJECT_JS))}, 'utf8');
+
+function makeEl(tag) {{
+  return {{
+    tagName: tag.toUpperCase(),
+    id: '',
+    attrs: {{}},
+    children: [],
+    parentNode: null,
+    parentElement: null,
+    listeners: {{}},
+    textContent: '',
+    innerText: '',
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }},
+    addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+    dispatchEvent() {{}},
+    focus() {{}},
+    getBoundingClientRect() {{ return {{ width: 320, height: 48 }}; }},
+    appendChild(child) {{ child.parentNode = this; child.parentElement = this; this.children.push(child); return child; }},
+    removeChild(child) {{ this.children = this.children.filter(c => c !== child); }},
+    querySelector(sel) {{
+      if (sel === ':scope > div') return this.children.find(c => c.tagName === 'DIV') || null;
+      return null;
+    }},
+    closest() {{ return footer; }},
+  }};
+}}
+
+const footer = makeEl('div');
+const leftGroup = makeEl('div');
+footer.appendChild(leftGroup);
+
+const ce = makeEl('div');
+let shouldFailSubmit = false;
+const box = {{
+  submit() {{
+    if (shouldFailSubmit) throw new Error('submit failed');
+  }},
+}};
+ce.__reactFiber$test = {{
+  tag: 10,
+  memoizedProps: {{ value: {{ inputBoxRef: {{ current: box }} }} }},
+  return: null,
+}};
+
+const doc = {{
+  body: makeEl('body'),
+  createElement: makeEl,
+  getElementById(id) {{ return leftGroup.children.find(c => c.id === id) || null; }},
+  querySelectorAll(sel) {{
+    if (sel === '[data-agent-composer-root]') return [footer];
+    if (sel.includes('Message input')) return [ce];
+    return [];
+  }},
+  querySelector() {{ return null; }},
+}};
+
+const winListeners = {{}};
+const win = {{
+  location: {{ pathname: '/', search: '?project=p1', origin: 'https://127.0.0.1:62672' }},
+  addEventListener(type, fn) {{ (winListeners[type] ||= []).push(fn); }},
+  removeEventListener(type, fn) {{
+    winListeners[type] = (winListeners[type] || []).filter(f => f !== fn);
+  }},
+}};
+
+const ctx = vm.createContext({{
+  window: win,
+  document: doc,
+  URLSearchParams,
+  Event: function(type) {{ this.type = type; }},
+  history: {{ pushState() {{}} }},
+  PopStateEvent: function() {{}},
+  setTimeout: (fn) => {{ fn(); return 0; }},
+}});
+
+vm.runInContext(src, ctx);
+const handler = winListeners.message[0];
+const oldReplies = [];
+const newReplies = [];
+const otherProjReplies = [];
+const oldIframeWin = {{ postMessage(msg) {{ oldReplies.push(msg); }} }};
+const newIframeWin = {{ postMessage(msg) {{ newReplies.push(msg); }} }};
+const otherIframeWin = {{ postMessage(msg) {{ otherProjReplies.push(msg); }} }};
+
+// 1. Draft iframe submits with runId -> old iframe context-ping must NOT consume its own handoff
+handler({{
+  origin: 'null',
+  source: oldIframeWin,
+  data: {{
+    type: 'ha-bugfix:send-draft-message',
+    requestId: 's1',
+    text: 'run task',
+    runId: 'run_123',
+    projectId: 'p1',
+    repoPath: '/repo/p1',
+  }},
+}});
+handler({{
+  origin: 'https://abc.scf.usercontent.goog',
+  source: oldIframeWin,
+  data: {{ type: 'ha-bugfix:context-ping', requestId: 'c_old' }},
+}});
+
+// 2. Remounted iframe in same project gets pendingRunId='run_123'
+handler({{
+  origin: 'https://abc.scf.usercontent.goog',
+  source: newIframeWin,
+  data: {{ type: 'ha-bugfix:context-ping', requestId: 'c_new_1' }},
+}});
+
+// 3. Mismatched project context must NOT receive pendingRunId
+win.location.search = '?project=p2';
+handler({{
+  origin: 'https://abc.scf.usercontent.goog',
+  source: otherIframeWin,
+  data: {{ type: 'ha-bugfix:context-ping', requestId: 'c_other' }},
+}});
+win.location.search = '?project=p1';
+
+// 4. Ack clears pendingRunId
+handler({{
+  origin: 'https://abc.scf.usercontent.goog',
+  source: newIframeWin,
+  data: {{ type: 'ha-bugfix:ack-pending-run', runId: 'run_123' }},
+}});
+handler({{
+  origin: 'https://abc.scf.usercontent.goog',
+  source: newIframeWin,
+  data: {{ type: 'ha-bugfix:context-ping', requestId: 'c_new_2' }},
+}});
+
+// 5. Failed draft submit clears pendingRunId
+shouldFailSubmit = true;
+handler({{
+  origin: 'null',
+  source: oldIframeWin,
+  data: {{
+    type: 'ha-bugfix:send-draft-message',
+    requestId: 's2',
+    text: 'run task fail',
+    runId: 'run_fail',
+    projectId: 'p1',
+  }},
+}});
+handler({{
+  origin: 'https://abc.scf.usercontent.goog',
+  source: newIframeWin,
+  data: {{ type: 'ha-bugfix:context-ping', requestId: 'c_after_fail' }},
+}});
+
+console.log(JSON.stringify({{
+  oldPong: oldReplies.find(m => m.requestId === 'c_old'),
+  newPong1: newReplies.find(m => m.requestId === 'c_new_1'),
+  otherPong: otherProjReplies.find(m => m.requestId === 'c_other'),
+  newPong2: newReplies.find(m => m.requestId === 'c_new_2'),
+  failResult: oldReplies.find(m => m.requestId === 's2'),
+  afterFailPong: newReplies.find(m => m.requestId === 'c_after_fail'),
+}}));
+"""
+    proc = _run_node(harness)
+    data = json.loads(proc.stdout)
+    assert data["oldPong"]["pendingRunId"] == ""
+    assert data["newPong1"]["pendingRunId"] == "run_123"
+    assert data["otherPong"]["pendingRunId"] == ""
+    assert data["newPong2"]["pendingRunId"] == ""
+    assert data["failResult"]["ok"] is False
+    assert data["afterFailPong"]["pendingRunId"] == ""
+
+
+def test_bridge_recovers_pending_run_from_context_pong_and_forwards_run_id():
+    bridge_dist = Path.home() / ".gemini/config/plugins/ha-auto-bugfix/mcp-bridge/dist/bridge.iife.js"
+    harness = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const src = fs.readFileSync({json.dumps(str(bridge_dist))}, 'utf8');
+
+const parentSent = [];
+const selectedRuns = [];
+const readyEvents = [];
+const listeners = {{}};
+const docEl = {{ dataset: {{}}, style: {{ colorScheme: '', setProperty() {{}} }}, setAttribute() {{}} }};
+const doc = {{ documentElement: docEl, body: null, addEventListener() {{}}, querySelectorAll() {{ return []; }}, createElement() {{ return {{ style: {{}} }}; }} }};
+const parentWin = {{
+  postMessage(msg) {{
+    parentSent.push(msg);
+    if (msg.method === 'ui/initialize') {{
+      queueMicrotask(() => {{
+        for (const fn of listeners.message || []) {{
+          fn({{
+            source: parentWin,
+            data: {{
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {{
+                protocolVersion: '2026-01-26',
+                hostCapabilities: {{ serverTools: {{}}, updateModelContext: {{ text: {{}} }} }},
+                hostContext: {{ theme: 'dark' }},
+              }},
+            }},
+          }});
+        }}
+      }});
+    }} else if (msg.type === 'ha-bugfix:context-ping') {{
+      queueMicrotask(() => {{
+        for (const fn of listeners.message || []) {{
+          fn({{
+            source: parentWin,
+            data: {{
+              type: 'ha-bugfix:context-pong',
+              requestId: msg.requestId,
+              context: {{ projectId: 'p1', projectName: 'proj-1', repoPath: '/repo/p1', viewMode: 'conversation' }},
+              pendingRunId: 'run_recovered_1',
+            }},
+          }});
+        }}
+      }});
+    }} else if (msg.type === 'ha-bugfix:draft-bridge-ping') {{
+      queueMicrotask(() => {{
+        for (const fn of listeners.message || []) {{
+          fn({{
+            source: parentWin,
+            data: {{ type: 'ha-bugfix:draft-bridge-pong', requestId: msg.requestId, hasComposer: true }},
+          }});
+        }}
+      }});
+    }} else if (msg.type === 'ha-bugfix:send-draft-message') {{
+      queueMicrotask(() => {{
+        for (const fn of listeners.message || []) {{
+          fn({{
+            source: parentWin,
+            data: {{ type: 'ha-bugfix:send-draft-result', requestId: msg.requestId, ok: true }},
+          }});
+        }}
+      }});
+    }}
+  }},
+}};
+const win = {{
+  parent: parentWin,
+  top: parentWin,
+  fetch: () => Promise.reject(new Error('orig fetch unused')),
+  selectRun(rid) {{ selectedRuns.push(rid); }},
+  addEventListener(type, fn) {{ (listeners[type] ||= []).push(fn); }},
+  removeEventListener(type, fn) {{ listeners[type] = (listeners[type] || []).filter(f => f !== fn); }},
+  dispatchEvent(ev) {{ if (ev && ev.type === 'agy-mcp-ready') readyEvents.push(ev.detail); }},
+  alert() {{}},
+}};
+
+const ctx = vm.createContext({{
+  window: win,
+  document: doc,
+  Headers,
+  Response,
+  CustomEvent: function(name, opts) {{ this.type = name; this.detail = opts && opts.detail; }},
+  MutationObserver: function() {{ return {{ observe() {{}} }}; }},
+  setTimeout,
+  clearTimeout,
+  queueMicrotask,
+}});
+
+vm.runInContext(src, ctx);
+
+(async () => {{
+  await win.__AGY_MCP_APP__.ready;
+  const recovered = win.__AGY_MCP_APP__.getPendingRunId();
+  win.__AGY_MCP_APP__.ackPendingRun(recovered);
+  const afterAck = win.__AGY_MCP_APP__.getPendingRunId();
+  await win.__AGY_MCP_APP__.sendMessage('hello draft', {{ runId: 'run_draft_2' }});
+  console.log(JSON.stringify({{
+    recovered,
+    afterAck,
+    selectedRuns,
+    readyEvents,
+    rememberMsg: parentSent.find(m => m.type === 'ha-bugfix:remember-pending-run'),
+    ackMsg: parentSent.find(m => m.type === 'ha-bugfix:ack-pending-run'),
+    draftSendMsg: parentSent.find(m => m.type === 'ha-bugfix:send-draft-message'),
+  }}));
+}})();
+"""
+    proc = _run_node(harness)
+    data = json.loads(proc.stdout)
+    assert data["recovered"] == "run_recovered_1"
+    assert data["afterAck"] == ""
+    assert data["selectedRuns"] == ["run_recovered_1"]
+    assert data["readyEvents"][0]["pendingRunId"] == "run_recovered_1"
+    assert data["ackMsg"] == {"type": "ha-bugfix:ack-pending-run", "runId": "run_recovered_1"}
+    assert data["rememberMsg"] == {
+        "type": "ha-bugfix:remember-pending-run",
+        "runId": "run_draft_2",
+        "projectId": "p1",
+        "repoPath": "/repo/p1",
+    }
+    assert data["draftSendMsg"]["runId"] == "run_draft_2"
+    assert data["draftSendMsg"]["projectId"] == "p1"
+    assert data["draftSendMsg"]["repoPath"] == "/repo/p1"

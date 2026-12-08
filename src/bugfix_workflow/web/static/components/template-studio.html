@@ -1,0 +1,55 @@
+<div id="templateWorkbench" style="display:none;">
+  <div class="tpl-studio-head">
+    <div class="tpl-studio-top">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0;">
+        <strong style="font-size:15px;">流程模板</strong>
+        <select id="tplEditorSelect" style="width:auto; min-width:180px; max-width:260px;" onchange="selectTemplateForEdit(this.value)"></select>
+        <span id="tplEditorBadges" style="display:inline-flex; gap:6px; align-items:center;"></span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" onclick="openCreateTemplateModal()">+ 新建</button>
+        <button type="button" class="btn btn-sm" id="btnTplSaveMeta" onclick="saveTemplateMeta()">保存</button>
+        <button type="button" class="btn btn-sm" id="btnTplRefresh" title="同步最新模板内容" onclick="syncTemplateStudioIfUpdated(true)">↻ 刷新</button>
+        <button type="button" class="btn btn-sm" onclick="openCreateTemplateModal(editingTemplateId)">另存为</button>
+        <button type="button" class="btn btn-sm" id="btnTplSetDefault" onclick="setTemplateAsDefault(editingTemplateId)">设为默认</button>
+        <button type="button" class="btn btn-sm btn-danger" id="btnTplDelete" onclick="deleteEditingTemplate()">删除</button>
+        <button type="button" class="btn btn-sm btn-primary" onclick="useTemplateForNewTask()">用此模板建任务</button>
+        <button type="button" class="btn btn-sm" id="btnTplClose" onclick="closeTemplateWorkspace()">返回任务</button>
+      </div>
+    </div>
+    <div class="tpl-studio-fields" id="tplStudioFields" style="display:none;">
+      <div>
+        <label>模板名称</label>
+        <input type="text" id="tplEditorName" placeholder="输入模板名称" />
+      </div>
+      <div>
+        <label>模板描述</label>
+        <input type="text" id="tplEditorDesc" placeholder="简述适用场景" />
+      </div>
+    </div>
+    <div id="tplStudioNotice" class="tpl-readonly-bar" style="display:none;"></div>
+  </div>
+
+  <div class="pipeline-wrap">
+    <div class="pipeline-label-row">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <strong>模板流程图</strong>
+        <span style="font-size:11px;">点击节点编辑 · 底部 <span class="mono">+</span> 插入步骤</span>
+        <button type="button" class="btn btn-sm" id="btnTplAddNode" onclick="openAddNodeDrawer(null, 'template')">+ 新增节点</button>
+        <button type="button" class="btn btn-sm" id="btnTplImpactCheck" onclick="openTemplateImpactCheck()">检查流程影响</button>
+        <span id="tplStudioFeedback" style="font-size:11px; color:var(--green);"></span>
+      </div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <span id="tplStageCount" style="font-size:12px;"></span>
+        <div class="zoom-ctrl" role="group" aria-label="流程图缩放">
+          <button type="button" class="zoom-btn" title="缩小" onclick="zoomPipeline('template', -0.15)">−</button>
+          <button type="button" class="zoom-btn zoom-val" id="tplZoomVal" title="重置为 100%" onclick="resetPipelineZoom('template', '100')">100%</button>
+          <button type="button" class="zoom-btn" title="放大" onclick="zoomPipeline('template', 0.15)">+</button>
+          <button type="button" class="zoom-btn" title="适应画布大小" onclick="resetPipelineZoom('template', 'fit')">适应</button>
+        </div>
+      </div>
+    </div>
+    <div class="pipeline-flow" id="tplPipelineFlow"></div>
+    <div class="stage-detail-bar" id="tplStageDetailBar"></div>
+  </div>
+</div>

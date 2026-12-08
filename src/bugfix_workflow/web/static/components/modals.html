@@ -1,0 +1,75 @@
+<!-- Image Lightbox -->
+<div class="img-lightbox" id="imgLightbox" onclick="closeImageLightbox()">
+  <button class="img-lightbox-close" onclick="closeImageLightbox()">关闭预览 (Esc)</button>
+  <img id="lightboxImg" src="" alt="截图放大预览" onclick="event.stopPropagation()" />
+</div>
+
+<!-- Create Template Modal -->
+<div class="modal-backdrop" id="createTemplateModal" onclick="if (event.target === this) closeCreateTemplateModal()">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="新建流程模板">
+    <div class="modal-head">
+      <span>新建流程模板</span>
+      <button type="button" class="btn-icon" onclick="closeCreateTemplateModal()" title="关闭 (Esc)">×</button>
+    </div>
+    <div class="modal-body">
+      <div>
+        <label>模板名称 *</label>
+        <input type="text" id="newTplName" placeholder="例如：新功能开发规范流 / 代码评审流" />
+      </div>
+      <div>
+        <label>模板说明（可选）</label>
+        <input type="text" id="newTplDesc" placeholder="说明适用场景与关键约束..." />
+      </div>
+      <div>
+        <label>创建基准（节点初始结构）</label>
+        <select id="newTplBase"></select>
+      </div>
+      <label class="check-item" style="margin-top:2px;">
+        <input type="checkbox" id="newTplSetDefault" /> 创建后设为当前项目默认模板
+      </label>
+      <div id="newTplFeedback" style="font-size:12px;"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-sm" onclick="closeCreateTemplateModal()">取消</button>
+      <button type="button" class="btn btn-sm btn-primary" id="btnConfirmCreateTpl" onclick="submitCreateTemplate()">创建并编排节点</button>
+    </div>
+  </div>
+</div>
+
+<!-- Template Impact & Residual Check Modal -->
+<div class="modal-backdrop modal-impact" id="impactCheckModal" onclick="if (event.target === this) closeImpactCheckModal()">
+  <div class="modal-card modal-card-lg" role="dialog" aria-modal="true" aria-labelledby="impactModalTitle">
+    <div class="modal-head">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <span id="impactModalTitle">流程影响与残留检查</span>
+        <span id="impactRiskBadge"></span>
+      </div>
+      <button type="button" class="btn-icon" onclick="closeImpactCheckModal()" title="关闭 (Esc)">×</button>
+    </div>
+    <div class="modal-body" id="impactCheckBody"></div>
+    <div class="modal-foot" style="flex-wrap:wrap;">
+      <button type="button" class="btn btn-sm" onclick="closeImpactCheckModal()">关闭</button>
+      <button type="button" class="btn btn-sm" id="btnSendImpactToConv" style="display:none;" onclick="sendImpactCheckToConversation()">发给 AI 深度优化并自动应用</button>
+      <button type="button" class="btn btn-sm btn-primary" id="btnApplyImpactCleanup" style="display:none;" onclick="applyImpactCleanups()">一键清理残留并保存模板</button>
+    </div>
+  </div>
+</div>
+
+<!-- In-DOM Confirm Dialog (safe inside sandboxed MCP App iframe) -->
+<div class="modal-backdrop modal-confirm" id="appConfirmModal" onclick="if (event.target === this) resolveConfirmDialog(false)">
+  <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-head">
+      <span id="confirmModalTitle">请确认</span>
+      <button type="button" class="btn-icon" onclick="resolveConfirmDialog(false)" title="关闭 (Esc)">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="confirm-msg" id="confirmModalMessage"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-sm" id="confirmModalCancelBtn" onclick="resolveConfirmDialog(false)">取消</button>
+      <button type="button" class="btn btn-sm btn-primary" id="confirmModalOkBtn" onclick="resolveConfirmDialog(true)">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="app-toast-host" id="appToastHost" aria-live="polite"></div>

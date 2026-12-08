@@ -15,7 +15,7 @@ from bugfix_workflow.integrations.antigravity_client import (
     AntigravityClient,
     AntigravityClientError,
 )
-from bugfix_workflow.models import RunRecord, StageProgress
+from bugfix_workflow.models import DeliverResult, RunRecord, StageProgress
 from bugfix_workflow.project_context import ProjectContext, resolve_effective_settings
 from bugfix_workflow.runner import WorkflowRunner
 from bugfix_workflow.workspace.git_sandbox import (
@@ -89,6 +89,9 @@ def build_node_ai_prompt(cfg: Settings, rec: RunRecord, stage: StageProgress) ->
     changed_hint = ", ".join(rec.changed_files) if rec.changed_files else "暂无"
     rule_text = stage.instruction.strip() or stage.description.strip() or stage.label
     ops_script = cfg.plugin_root / "skills" / "ha-auto-bugfix" / "scripts" / "bugfix_ops.sh"
+    other_enabled = [s for s in rec.stages if s.enabled and s.key != stage.key]
+    will_complete = all(s.status in ("done", "skipped") for s in other_enabled)
+    run_status_arg = " --run-status completed" if will_complete else ""
 
     return (
         f"请执行指定流程节点任务（run_id={rec.run_id}，节点={stage.key} / {stage.label}）：\n"
@@ -103,26 +106,29 @@ def build_node_ai_prompt(cfg: Settings, rec: RunRecord, stage: StageProgress) ->
         f"--run-id {rec.run_id} --stage {stage.key} --stage-status running --message \"正在执行 {stage.label}\"\n"
         f"5. 完成后请务必上报结果（并附简要输出日志）：\n"
         f"   {ops_script} step-update "
-        f"--run-id {rec.run_id} --stage {stage.key} --stage-status done --message \"{stage.label} 已完成\" --output-log \"<执行结果摘要>\""
+        f"--run-id {rec.run_id} --stage {stage.key} --stage-status done{run_status_arg} --message \"{stage.label} 已完成\" --output-log \"<执行结果摘要>\""
     )
 
 
-def execute_git_push_node(cfg: Settings, rec: RunRecord, stage: StageProgress) -> tuple[bool, str, str]:
+def _run_git_push_with_meta(
+    cfg: Settings, rec: RunRecord, stage: StageProgress
+) -> tuple[bool, str, str, DeliverResult | None]:
     """Commit (if auto_commit enabled and changes exist) and push target branch to origin."""
     repo = cfg.target_repo_path.resolve()
     if not (repo / ".git").exists():
-        return False, f"目标路径不是 Git 仓库: {repo}", ""
+        return False, f"目标路径不是 Git 仓库: {repo}", "", None
 
+    opt_branch = "" if rec.options.commit_branch == "__new__" else rec.options.commit_branch
     raw_branch = (
         str(stage.params.get("branch") or "")
         or (rec.deliver_result.branch_name if rec.deliver_result else "")
-        or rec.options.commit_branch
+        or opt_branch
         or cfg.target_commit_branch
     ).strip()
     try:
         branch = validate_branch_name(raw_branch, "推送分支")
     except ValueError as exc:
-        return False, str(exc), str(exc)
+        return False, str(exc), str(exc), None
 
     logs: list[str] = []
     auto_commit = bool(stage.params.get("auto_commit", False))
@@ -132,7 +138,7 @@ def execute_git_push_node(cfg: Settings, rec: RunRecord, stage: StageProgress) -
         current_head = head_proc.stdout.strip()
         if current_head != branch:
             msg = f"自动提交跳过：主仓库当前在 {current_head}，与目标推送分支 {branch} 不一致。"
-            return False, msg, msg
+            return False, msg, msg, None
 
         status_proc = _run_cmd(["git", "status", "--porcelain=v1", "-uall"], repo)
         changed: list[str] = []
@@ -151,7 +157,7 @@ def execute_git_push_node(cfg: Settings, rec: RunRecord, stage: StageProgress) -
             add_proc = _run_cmd(["git", "add", "--", *changed], repo)
             logs.append(_format_cmd_output(["git", "add", "--", *changed], add_proc))
             if add_proc.returncode != 0:
-                return False, "git add 失败", "\n".join(logs)
+                return False, "git add 失败", "\n".join(logs), None
 
             commit_msg = (
                 str(stage.params.get("commit_message") or "").strip()
@@ -161,14 +167,14 @@ def execute_git_push_node(cfg: Settings, rec: RunRecord, stage: StageProgress) -
             commit_proc = _run_cmd(["git", "commit", "-m", commit_msg], repo)
             logs.append(_format_cmd_output(["git", "commit", "-m", commit_msg], commit_proc))
             if commit_proc.returncode != 0:
-                return False, "git commit 失败", "\n".join(logs)
+                return False, "git commit 失败", "\n".join(logs), None
         else:
             logs.append("工作区无未提交改动，直接推送已有提交。")
 
     ref_check = _run_cmd(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], repo)
     if ref_check.returncode != 0:
         msg = f"本地不存在分支 {branch}，无法推送。"
-        return False, msg, "\n".join([*logs, msg])
+        return False, msg, "\n".join([*logs, msg]), None
 
     push_cmd = ["git", "push", "origin", f"refs/heads/{branch}:refs/heads/{branch}"]
     create_mr = bool(stage.params.get("create_mr", False))
@@ -177,7 +183,7 @@ def execute_git_push_node(cfg: Settings, rec: RunRecord, stage: StageProgress) -
         try:
             clean_target = validate_branch_name(mr_target, "MR 目标分支")
         except ValueError as exc:
-            return False, str(exc), str(exc)
+            return False, str(exc), str(exc), None
         mr_title = (
             str(stage.params.get("mr_title") or "").strip()
             or f"fix: {rec.bug.issue_key + ' ' if rec.bug.issue_key else ''}{rec.bug.title}"
@@ -196,11 +202,37 @@ def execute_git_push_node(cfg: Settings, rec: RunRecord, stage: StageProgress) -
     push_proc = _run_cmd(push_cmd, repo)
     logs.append(_format_cmd_output(push_cmd, push_proc))
     if push_proc.returncode != 0:
-        return False, f"推送分支 {branch} 失败", "\n".join(logs)
+        return False, f"推送分支 {branch} 失败", "\n".join(logs), None
 
-    mr_url, _ = parse_mr_url_from_push_output(f"{push_proc.stdout}\n{push_proc.stderr}")
+    mr_url, mr_iid = parse_mr_url_from_push_output(f"{push_proc.stdout}\n{push_proc.stderr}")
     summary = f"已推送 {branch} 到 origin" + (f"（MR: {mr_url}）" if mr_url else "")
-    return True, summary, "\n".join(logs)
+    if rec.deliver_result is not None:
+        update_fields: dict[str, object] = {
+            "pushed": True,
+            "dry_run": False,
+            "branch_name": branch,
+        }
+        if mr_url:
+            update_fields["mr_url"] = mr_url
+        if mr_iid is not None:
+            update_fields["mr_iid"] = mr_iid
+        deliver_res = rec.deliver_result.model_copy(update=update_fields)
+    else:
+        deliver_res = DeliverResult(
+            committed=auto_commit,
+            pushed=True,
+            dry_run=False,
+            branch_name=branch,
+            mr_url=mr_url,
+            mr_iid=mr_iid,
+        )
+    return True, summary, "\n".join(logs), deliver_res
+
+
+def execute_git_push_node(cfg: Settings, rec: RunRecord, stage: StageProgress) -> tuple[bool, str, str]:
+    """Commit (if auto_commit enabled and changes exist) and push target branch to origin."""
+    ok, summary, log_text, _ = _run_git_push_with_meta(cfg, rec, stage)
+    return ok, summary, log_text
 
 
 def execute_git_merge_node(cfg: Settings, rec: RunRecord, stage: StageProgress) -> tuple[bool, str, str]:
@@ -432,9 +464,10 @@ def _run_deterministic_sequence(
                 message=f"正在执行节点「{stage.label}」...",
             )
 
+        deliver_res: DeliverResult | None = None
         try:
             if stage.action_type == "git_push":
-                ok, summary, log_text = execute_git_push_node(cfg, latest, stage)
+                ok, summary, log_text, deliver_res = _run_git_push_with_meta(cfg, latest, stage)
             elif stage.action_type == "git_merge":
                 ok, summary, log_text = execute_git_merge_node(cfg, latest, stage)
             else:
@@ -451,6 +484,7 @@ def _run_deterministic_sequence(
             run_status=final_run_status,
             level="success" if ok else "error",
             message=summary,
+            deliver_result=deliver_res if ok else None,
             output_log=log_text,
             error=summary if not ok else None,
         )
@@ -513,7 +547,13 @@ def run_node_chain(
         return updated
 
     if continue_after:
-        queue_keys = [s.key for s in rec.stages[start_idx:] if s.enabled]
+        queue_keys = [target_stage.key]
+        for s in rec.stages[start_idx + 1:]:
+            if not s.enabled:
+                continue
+            if s.trigger_mode == "manual":
+                break
+            queue_keys.append(s.key)
     else:
         queue_keys = [target_stage.key]
 

@@ -1,0 +1,182 @@
+/* Architectural 2D DAG Pipeline Flowchart */
+.pipeline-wrap {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: #fafbfc;
+  background-image: radial-gradient(#d8dee4 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+.pipeline-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.pipeline-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.legend-item { display: inline-flex; align-items: center; gap: 4px; }
+.legend-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  border: 1px solid transparent;
+  display: inline-block;
+}
+.pipeline-flow {
+  width: 100%;
+  max-width: 100%;
+  height: clamp(360px, 56vh, 560px);
+  display: flex;
+  overflow: auto;
+  cursor: grab;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.pipeline-flow::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.pipeline-flow.panning {
+  cursor: grabbing;
+  user-select: none;
+}
+.dag-svg {
+  display: block;
+  flex: 0 0 auto;
+  margin: auto;
+  transform-origin: top left;
+}
+.zoom-ctrl {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.zoom-btn {
+  border: none;
+  border-right: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--ink);
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.zoom-btn:last-child { border-right: none; }
+.zoom-btn:hover { background: var(--surface-muted); }
+.zoom-val {
+  min-width: 46px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+}
+.dag-node { cursor: pointer; }
+.dag-node:hover .dag-card { stroke: var(--blue); }
+.dag-node.selected .dag-card { stroke-width: 2.2; filter: drop-shadow(0 0 0 rgba(9, 105, 218, 0.25)); }
+.dag-add-btn {
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  cursor: pointer;
+}
+.dag-node.tail-node .dag-add-btn { opacity: 0.75; }
+.dag-node:hover .dag-add-btn,
+.dag-node.selected .dag-add-btn,
+.dag-add-btn:hover { opacity: 1; }
+.dag-add-btn:hover circle { fill: var(--blue); }
+.dag-add-btn:hover path { stroke: #ffffff; }
+.dag-run-btn {
+  cursor: pointer;
+}
+.dag-run-btn rect {
+  fill: #0969da;
+  transition: fill 0.15s ease;
+}
+.dag-run-btn text {
+  fill: #ffffff;
+}
+.dag-run-btn:hover rect {
+  fill: #0550ae;
+}
+.dag-run-btn.is-waiting rect {
+  fill: #1a7f37;
+}
+.dag-run-btn.is-waiting:hover rect {
+  fill: #116329;
+}
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.preset-chip {
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.preset-chip:hover { border-color: var(--blue); color: var(--blue); background: #eff6ff; }
+.node-ctrl-box {
+  border: 1px solid var(--border);
+  background: #fafbfc;
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.node-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.btn-danger {
+  color: var(--red);
+  border-color: var(--red-border);
+  background: #fff5f5;
+}
+.btn-danger:hover { background: var(--red-bg); }
+.dag-edge {
+  fill: none;
+  stroke: #94a3b8;
+  stroke-width: 1.5;
+}
+.dag-edge.done-edge { stroke: #4ac26b; stroke-width: 1.8; }
+.dag-edge.active-edge {
+  stroke: var(--blue);
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+  animation: dashFlow 0.8s linear infinite;
+}
+.dag-edge.retry-edge { stroke: #d4a72c; stroke-dasharray: 4 3; }
+.dag-edge.fail-edge { stroke: #cf222e; stroke-width: 1.8; }
+@keyframes dashFlow { to { stroke-dashoffset: -20; } }
+.dag-spinner {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: spin 0.85s linear infinite;
+}
+.stage-detail-bar {
+  margin-top: 10px;
+  padding: 7px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}

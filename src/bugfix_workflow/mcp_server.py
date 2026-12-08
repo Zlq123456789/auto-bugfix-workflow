@@ -1,4 +1,4 @@
-"""MCP App stdio server exposing the AutoFlow workbench to Antigravity sidebar and side pane."""
+"""MCP App stdio server exposing the AutoFlow workbench to the Antigravity side pane."""
 
 from __future__ import annotations
 
@@ -8,13 +8,15 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
 from bugfix_workflow.config import get_settings
-from bugfix_workflow.web.app import create_app
+from bugfix_workflow.models import normalize_dynamic_stages
+from bugfix_workflow.web.frontend import frontend_fingerprint, render_workbench_html
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_ROOT = Path(
@@ -108,6 +110,8 @@ mcp = MCPServer("ha-auto-bugfix")
 
 @lru_cache(maxsize=1)
 def _get_asgi_app():
+    from bugfix_workflow.web.app import create_app
+
     settings = get_settings(env_file=REPO_ROOT / ".env")
     return create_app(settings=settings, env_path=REPO_ROOT / ".env")
 
@@ -121,7 +125,7 @@ def _get_asgi_client() -> httpx.AsyncClient:
     )
 
 
-_HTML_CACHE: dict[tuple[str, int, int], str] = {}
+_HTML_CACHE: dict[tuple[Any, ...], str] = {}
 
 
 @mcp.resource(
@@ -133,35 +137,45 @@ _HTML_CACHE: dict[tuple[str, int, int], str] = {}
 def bugfix_app_html() -> str:
     """Return the self-contained HTML workbench bundled with the MCP App bridge."""
     override_path = os.environ.get("BUGFIX_MCP_APP_HTML", "").strip()
-    html_path = (
-        Path(override_path)
-        if override_path
-        else REPO_ROOT / "src/bugfix_workflow/web/static/index.html"
-    )
     bridge_path = PLUGIN_ROOT / "mcp-bridge/dist/bridge.iife.js"
     bridge_mtime = bridge_path.stat().st_mtime_ns if bridge_path.is_file() else 0
-    cache_key = (
-        str(html_path),
-        html_path.stat().st_mtime_ns,
-        bridge_mtime,
-    )
+
+    if override_path:
+        html_path = Path(override_path)
+        cache_key: tuple[Any, ...] = (
+            "override",
+            str(html_path),
+            html_path.stat().st_mtime_ns,
+            bridge_mtime,
+        )
+    else:
+        fp = frontend_fingerprint()
+        cache_key = ("modular", fp, bridge_mtime)
+
     cached = _HTML_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
-    html = html_path.read_text(encoding="utf-8")
     bridge_js = bridge_path.read_text(encoding="utf-8") if bridge_path.is_file() else ""
     bridge_script = f"<script>\n{bridge_js}\n</script>\n" if bridge_js else ""
 
-    head_end = html.find("</head>")
-    if head_end != -1:
-        html = html[:head_end] + DARK_THEME_OVERRIDES + "\n" + html[head_end:]
+    if override_path:
+        html = Path(override_path).read_text(encoding="utf-8")
+        head_end = html.find("</head>")
+        if head_end != -1:
+            html = html[:head_end] + DARK_THEME_OVERRIDES + "\n" + html[head_end:]
+        else:
+            bridge_script = f"{DARK_THEME_OVERRIDES}\n{bridge_script}"
+        marker = "<script>"
+        idx = html.find(marker)
+        result = html[:idx] + bridge_script + html[idx:] if idx != -1 else bridge_script + html
     else:
-        bridge_script = f"{DARK_THEME_OVERRIDES}\n{bridge_script}"
+        result = render_workbench_html(
+            inline=True,
+            extra_head=DARK_THEME_OVERRIDES,
+            before_scripts=bridge_script,
+        )
 
-    marker = "<script>"
-    idx = html.find(marker)
-    result = html[:idx] + bridge_script + html[idx:] if idx != -1 else bridge_script + html
     if len(_HTML_CACHE) >= 4:
         _HTML_CACHE.clear()
     _HTML_CACHE[cache_key] = result
@@ -171,13 +185,12 @@ def bugfix_app_html() -> str:
 @mcp.tool(
     name="open_bugfix_panel",
     title="AutoFlow",
-    description="Open the AutoFlow interactive workflow workbench in the sidebar or side pane.",
+    description="Open the AutoFlow interactive workflow workbench in the side pane.",
     meta={
         "ui": {"resourceUri": APP_URI},
         "com.google.antigravity/ui": {
             "entrypoints": [
                 {"type": "aux_pane", "title": "AutoFlow"},
-                {"type": "global", "title": "AutoFlow"},
             ]
         },
     },
@@ -193,6 +206,219 @@ def open_bugfix_panel(run_id: str | None = None) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=summary)],
         structured_content={"run_id": rid, "panel": "autoflow"},
+    )
+
+
+def _format_run_tool_result(resp: httpx.Response, summary_prefix: str) -> CallToolResult:
+    """Convert a FastAPI run endpoint response into a concise MCP CallToolResult."""
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {"detail": resp.text}
+    if resp.status_code >= 400:
+        detail = data.get("detail") if isinstance(data, dict) else resp.text
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"{summary_prefix} failed ({resp.status_code}): {detail}")],
+            structured_content={"status": resp.status_code, "detail": detail},
+            is_error=True,
+        )
+    run_id = data.get("run_id", "") if isinstance(data, dict) else ""
+    stages = data.get("stages", []) if isinstance(data, dict) else []
+    compact_stages = [{"key": s.get("key"), "label": s.get("label"), "status": s.get("status")} for s in stages]
+    return CallToolResult(
+        content=[
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {
+                        "summary": summary_prefix,
+                        "run_id": run_id,
+                        "status": data.get("status") if isinstance(data, dict) else "",
+                        "stages": compact_stages,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        ],
+        structured_content={"run_id": run_id, "stages": compact_stages},
+    )
+
+
+@mcp.tool(
+    name="create_auto_run",
+    description=(
+        "Create a new AutoFlow run directly from a conversation task without selecting a fixed template. "
+        "Pass planned stages ([{key, label, description, instruction}]) to generate the flowchart immediately, "
+        "then call open_bugfix_panel(run_id=...) to display it."
+    ),
+)
+async def create_auto_run(
+    title: str,
+    description: str = "",
+    stages: list[dict[str, Any]] | None = None,
+    repo_path: str = "",
+    commit_branch: str = "",
+    model_label: str = "",
+) -> CallToolResult:
+    """Create a dynamic AutoFlow run from a conversation task."""
+    params = {"repo_path": repo_path.strip()} if repo_path.strip() else None
+    client = _get_asgi_client()
+    resp = await client.post(
+        "/api/runs/auto",
+        params=params,
+        json={
+            "title": title,
+            "description": description,
+            "stages": stages,
+            "commit_branch": commit_branch,
+            "model_label": model_label,
+        },
+    )
+    return _format_run_tool_result(resp, "Created dynamic AutoFlow run")
+
+
+@mcp.tool(
+    name="set_run_stages",
+    description=(
+        "Set or replace the dynamic workflow stages for an existing AutoFlow run "
+        "(used when a task starts with the empty builtin_auto template)."
+    ),
+)
+async def set_run_stages(
+    run_id: str,
+    stages: list[dict[str, Any]],
+    message: str = "",
+    run_status: str | None = None,
+) -> CallToolResult:
+    """Populate or replace dynamic workflow stages on a run."""
+    rid = quote(run_id.strip(), safe="")
+    if not rid:
+        return CallToolResult(content=[TextContent(type="text", text="run_id is required")], is_error=True)
+    client = _get_asgi_client()
+    resp = await client.put(
+        f"/api/runs/{rid}/stages",
+        json={"stages": stages, "message": message, "run_status": run_status},
+    )
+    return _format_run_tool_result(resp, f"Updated stages for run_id={run_id}")
+
+
+@mcp.tool(
+    name="update_run_stage",
+    description="Update the execution status (pending|waiting|running|retrying|done|failed|skipped) of a stage in an AutoFlow run.",
+)
+async def update_run_stage(
+    run_id: str,
+    stage_key: str,
+    stage_status: str = "running",
+    message: str = "",
+    stage_label: str | None = None,
+    run_status: str | None = None,
+) -> CallToolResult:
+    """Update a single workflow stage status from conversation."""
+    rid = quote(run_id.strip(), safe="")
+    if not rid:
+        return CallToolResult(content=[TextContent(type="text", text="run_id is required")], is_error=True)
+    client = _get_asgi_client()
+    resp = await client.post(
+        f"/api/runs/{rid}/progress",
+        json={
+            "stage_key": stage_key,
+            "stage_status": stage_status,
+            "stage_label": stage_label,
+            "message": message,
+            "run_status": run_status,
+            "model_source": "client",
+        },
+    )
+    return _format_run_tool_result(resp, f"Updated stage {stage_key} -> {stage_status}")
+
+
+@mcp.tool(
+    name="update_workflow_template",
+    description=(
+        "Update the stages (and optionally name/description) of a custom AutoFlow workflow template "
+        "(e.g., after optimizing or removing residual references from deleted nodes)."
+    ),
+)
+async def update_workflow_template(
+    template_id: str,
+    stages: list[dict[str, Any]],
+    name: str | None = None,
+    description: str | None = None,
+    repo_path: str = "",
+    project_id: str = "",
+) -> CallToolResult:
+    """Update a custom workflow template's stage list from conversation."""
+    tid = quote(template_id.strip(), safe="")
+    if not tid:
+        return CallToolResult(content=[TextContent(type="text", text="template_id is required")], is_error=True)
+    try:
+        normalized = normalize_dynamic_stages(stages)
+    except ValueError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=f"Invalid stages: {exc}")], is_error=True)
+
+    payload: dict[str, Any] = {"stages": [s.model_dump() for s in normalized]}
+    if name is not None:
+        payload["name"] = name
+    if description is not None:
+        payload["description"] = description
+
+    params: dict[str, str] = {}
+    if repo_path.strip():
+        params["repo_path"] = repo_path.strip()
+    if project_id.strip():
+        params["project_id"] = project_id.strip()
+
+    client = _get_asgi_client()
+    resp = await client.put(
+        f"/api/workflow-templates/{tid}",
+        params=params or None,
+        json=payload,
+    )
+    if resp.status_code == 404 and params:
+        resp = await client.put(f"/api/workflow-templates/{tid}", json=payload)
+
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {"detail": resp.text}
+
+    if resp.status_code >= 400:
+        detail = data.get("detail") if isinstance(data, dict) else resp.text
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Failed to update template {template_id} ({resp.status_code}): {detail}")],
+            structured_content={"status": resp.status_code, "detail": detail},
+            is_error=True,
+        )
+
+    tpl = data.get("template") if isinstance(data, dict) else {}
+    tpl_stages = tpl.get("stages", []) if isinstance(tpl, dict) else []
+    compact_stages = [
+        {"key": s.get("key"), "label": s.get("label"), "enabled": s.get("enabled", True)}
+        for s in tpl_stages
+    ]
+    tpl_id_out = tpl.get("id", template_id) if isinstance(tpl, dict) else template_id
+    tpl_name_out = tpl.get("name", "") if isinstance(tpl, dict) else ""
+    return CallToolResult(
+        content=[
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {
+                        "summary": f"Updated workflow template {tpl_id_out}",
+                        "template_id": tpl_id_out,
+                        "name": tpl_name_out,
+                        "stages": compact_stages,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        ],
+        structured_content={
+            "template_id": tpl_id_out,
+            "template_updated": True,
+            "stages": compact_stages,
+        },
     )
 
 

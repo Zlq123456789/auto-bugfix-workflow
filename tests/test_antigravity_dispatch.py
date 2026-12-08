@@ -116,7 +116,10 @@ def test_web_auto_dispatch_client_mode_and_model_source(tmp_path: Path, monkeypa
     assert 'id="webModelPickerWrap" style="margin-bottom:4px; display:none;"' in html
     assert 'id="setTargetProjectId"' in html
     assert 'id="manualSubmitBar"' in html
-    assert "let executionMode = 'web';" in html
+    assert "/static/js/state.js" in html
+    state_js_resp = client.get("/static/js/state.js")
+    assert state_js_resp.status_code == 200
+    assert "let executionMode = 'web';" in state_js_resp.text
     assert "网页模型" not in html
     assert "网页指定模型" not in html
 
@@ -406,3 +409,90 @@ async def test_mcp_bugfix_api_handles_manual_form_data_and_files(tmp_path: Path,
     assert getattr(res_no_file, "is_error", False) is False
     assert sc_no_file["status"] == 200
     assert json.loads(sc_no_file["body_text"])["bug"]["title"] == "纯文本手动任务"
+
+
+async def test_mcp_open_bugfix_panel_omits_global_sidebar_entrypoint() -> None:
+    import bugfix_workflow.mcp_server as mcp_mod
+
+    tools = await mcp_mod.mcp.list_tools()
+    panel_tool = next(t for t in tools if t.name == "open_bugfix_panel")
+    ui_meta = (panel_tool.meta or {}).get("com.google.antigravity/ui") or {}
+    entrypoints = ui_meta.get("entrypoints") or []
+    assert entrypoints == [{"type": "aux_pane", "title": "AutoFlow"}]
+
+
+async def test_mcp_create_auto_run_and_dynamic_stage_tools(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    import bugfix_workflow.mcp_server as mcp_mod
+
+    env_file = tmp_path / ".env"
+    update_env_file(
+        env_file,
+        {
+            "RUNS_DIR": str(tmp_path / "runs"),
+            "WORKTREE_ROOT": str(tmp_path / "wt"),
+            "TARGET_REPO_PATH": str(tmp_path),
+        },
+    )
+    cfg = get_settings(env_file=env_file)
+    test_app = create_app(
+        settings=cfg,
+        env_path=env_file,
+        ag_client_factory=lambda: AntigravityClient(ls_address="", csrf_token=""),
+    )
+    test_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=test_app),
+        base_url="http://bugfix.local",
+    )
+    monkeypatch.setattr(mcp_mod, "_get_asgi_client", lambda: test_client)
+
+    create_res = await mcp_mod.mcp.call_tool(
+        "create_auto_run",
+        {
+            "title": "对话直接发起动态任务",
+            "description": "不选模板自动生成流程",
+            "stages": [
+                {"key": "research", "label": "调研分析"},
+                {"key": "implement", "label": "编写实现"},
+            ],
+        },
+    )
+    assert getattr(create_res, "is_error", False) is False
+    sc = getattr(create_res, "structured_content", None) or {}
+    run_id = sc["run_id"]
+    assert [s["key"] for s in sc["stages"]] == ["research", "implement"]
+
+    set_res = await mcp_mod.mcp.call_tool(
+        "set_run_stages",
+        {
+            "run_id": run_id,
+            "stages": [
+                {"key": "research", "label": "调研分析"},
+                {"key": "implement", "label": "编写实现"},
+                {"key": "verify", "label": "验证输出"},
+            ],
+            "message": "补充验证阶段",
+        },
+    )
+    assert getattr(set_res, "is_error", False) is False
+    assert [s["key"] for s in (getattr(set_res, "structured_content", None) or {})["stages"]] == [
+        "research",
+        "implement",
+        "verify",
+    ]
+
+    upd_res = await mcp_mod.mcp.call_tool(
+        "update_run_stage",
+        {
+            "run_id": run_id,
+            "stage_key": "verify",
+            "stage_status": "done",
+            "message": "验证完成",
+            "run_status": "completed",
+        },
+    )
+    assert getattr(upd_res, "is_error", False) is False
+    upd_sc = getattr(upd_res, "structured_content", None) or {}
+    assert upd_sc["stages"][2]["status"] == "done"
+
+
